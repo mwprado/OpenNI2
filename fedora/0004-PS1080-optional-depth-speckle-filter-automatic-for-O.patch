@@ -1,0 +1,413 @@
+From 964bc0b8b61c2586cb963dcc68b6698e07641185 Mon Sep 17 00:00:00 2001
+From: Moacyr Prado <mwprado@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 23:22:29 -0300
+Subject: [PATCH 4/4] PS1080: optional depth speckle filter, automatic for
+ Orbbec sensors
+
+Orbbec's vendor driver for the Astra family removes small islands of
+depth before delivering each frame. Add an equivalent, independently
+written filter to the open PS1080 driver so these sensors give the same
+picture without the closed driver.
+
+Pixels join a region with their 4-neighbours when both hold depth and
+differ by at most SpeckleMaxDiff; regions of at most SpeckleMaxSize
+pixels are cleared. The result matches OpenCV's filterSpeckles.
+
+New depth stream properties, readable from PS1080.ini [Depth]:
+  SpeckleFilter   0 off, 1 on, 2 automatic (default: on when the USB
+                  vendor is 2bc5, so PrimeSense devices are unaffected)
+  SpeckleMaxDiff  0 picks 4 at 640 px wide, 5 otherwise
+  SpeckleMaxSize  0 picks 90 / 240 / 4000 at 320 / 640 / 1280 px wide
+---
+ Config/OpenNI2/Drivers/PS1080.ini             |   9 ++
+ Include/PS1080.h                              |   6 +
+ .../PS1080/Sensor/XnDepthProcessor.cpp        |  28 ++++
+ .../Drivers/PS1080/Sensor/XnDepthProcessor.h  |   2 +
+ .../PS1080/Sensor/XnSensorDepthStream.cpp     |  42 +++++-
+ .../PS1080/Sensor/XnSensorDepthStream.h       |  10 ++
+ .../Drivers/PS1080/Sensor/XnSpeckleFilter.cpp | 136 ++++++++++++++++++
+ .../Drivers/PS1080/Sensor/XnSpeckleFilter.h   |  38 +++++
+ 8 files changed, 270 insertions(+), 1 deletion(-)
+ create mode 100644 Source/Drivers/PS1080/Sensor/XnSpeckleFilter.cpp
+ create mode 100644 Source/Drivers/PS1080/Sensor/XnSpeckleFilter.h
+
+diff --git a/Config/OpenNI2/Drivers/PS1080.ini b/Config/OpenNI2/Drivers/PS1080.ini
+index c7c2348..86588c6 100644
+--- a/Config/OpenNI2/Drivers/PS1080.ini
++++ b/Config/OpenNI2/Drivers/PS1080.ini
+@@ -40,6 +40,15 @@
+ ; Frames per second (default is 30)
+ ;FPS=30
+ 
++; Speckle filter: removes small islands of depth (noise around edges and on dark or shiny
++; surfaces). 0 - Off, 1 - On, 2 - Automatic: on for Orbbec devices (default)
++;SpeckleFilter=2
++; Largest depth step, in output units (mm), that keeps two neighbouring pixels in one region.
++; 0 - by resolution (4 at 640 wide, 5 otherwise)
++;SpeckleMaxDiff=0
++; Regions of at most this many pixels are removed. 0 - by resolution (90 / 240 / 4000 at 320 / 640 / 1280 wide)
++;SpeckleMaxSize=0
++
+ ; Min depth cutoff. 0-10000 mm (default is 0)
+ ;MinDepthValue=0
+ 
+diff --git a/Include/PS1080.h b/Include/PS1080.h
+index 561f766..c1e34a8 100644
+--- a/Include/PS1080.h
++++ b/Include/PS1080.h
+@@ -187,6 +187,12 @@ enum
+ 	XN_STREAM_PROPERTY_WAVELENGTH_CORRECTION = 0x1080FF46, // "WavelengthCorrection"
+ 	/** Boolean */
+ 	XN_STREAM_PROPERTY_WAVELENGTH_CORRECTION_DEBUG = 0x1080FF47, // "WavelengthCorrectionDebug"
++	/** Integer: 0 - off, 1 - on, 2 - automatic (on for Orbbec devices). Default: 2 */
++	XN_STREAM_PROPERTY_SPECKLE_FILTER = 0x1080FF48, // "SpeckleFilter"
++	/** Integer: largest depth step (in output units) that joins two pixels. 0 - by resolution */
++	XN_STREAM_PROPERTY_SPECKLE_MAX_DIFF = 0x1080FF49, // "SpeckleMaxDiff"
++	/** Integer: regions of at most this many pixels are removed. 0 - by resolution */
++	XN_STREAM_PROPERTY_SPECKLE_MAX_SIZE = 0x1080FF4A, // "SpeckleMaxSize"
+ 
+ 	/*******************************************************************/
+ 	/* Color stream properties                                         */
+diff --git a/Source/Drivers/PS1080/Sensor/XnDepthProcessor.cpp b/Source/Drivers/PS1080/Sensor/XnDepthProcessor.cpp
+index de75ac0..cde8526 100644
+--- a/Source/Drivers/PS1080/Sensor/XnDepthProcessor.cpp
++++ b/Source/Drivers/PS1080/Sensor/XnDepthProcessor.cpp
+@@ -140,6 +140,34 @@ void XnDepthProcessor::OnEndOfFrame(const XnSensorProtocolResponseHeader* pHeade
+ 	}
+ 	else
+ 	{
++		if (GetStream()->IsSpeckleFilterActive())
++		{
++			XnUInt32 nWidth = GetStream()->GetXRes();
++			XnUInt32 nHeight = GetStream()->GetYRes();
++			if (GetStream()->m_FirmwareCropMode.GetValue() != XN_FIRMWARE_CROPPING_MODE_DISABLED)
++			{
++				nWidth = (XnUInt32)GetStream()->m_FirmwareCropSizeX.GetValue();
++				nHeight = (XnUInt32)GetStream()->m_FirmwareCropSizeY.GetValue();
++			}
++
++			// Only filter frames whose buffer is exactly one depth map.
++			if ((XnUInt64)nWidth * nHeight * sizeof(OniDepthPixel) == GetWriteBuffer()->GetSize())
++			{
++				XnUInt32 nMaxDiff = (XnUInt32)GetStream()->m_SpeckleMaxDiff.GetValue();
++				XnUInt32 nMaxRegion = (XnUInt32)GetStream()->m_SpeckleMaxSize.GetValue();
++				XnUInt32 nDefaultDiff;
++				XnUInt32 nDefaultRegion;
++				XnSpeckleFilter::GetDefaults(nWidth, &nDefaultDiff, &nDefaultRegion);
++				if (nMaxDiff == 0) nMaxDiff = nDefaultDiff;
++				if (nMaxRegion == 0) nMaxRegion = nDefaultRegion;
++
++				if (!m_speckleFilter.Apply((OniDepthPixel*)GetWriteBuffer()->GetData(), nWidth, nHeight, nMaxDiff, nMaxRegion))
++				{
++					xnLogWarning(XN_MASK_SENSOR_READ, "Speckle filter skipped: out of memory");
++				}
++			}
++		}
++
+ 		if (m_applyRegistrationOnEnd)
+ 		{
+ 			GetStream()->ApplyRegistration((OniDepthPixel*)GetWriteBuffer()->GetData());
+diff --git a/Source/Drivers/PS1080/Sensor/XnDepthProcessor.h b/Source/Drivers/PS1080/Sensor/XnDepthProcessor.h
+index 1940633..8ed665d 100644
+--- a/Source/Drivers/PS1080/Sensor/XnDepthProcessor.h
++++ b/Source/Drivers/PS1080/Sensor/XnDepthProcessor.h
+@@ -26,6 +26,7 @@
+ //---------------------------------------------------------------------------
+ #include "XnFrameStreamProcessor.h"
+ #include "XnSensorDepthStream.h"
++#include "XnSpeckleFilter.h"
+ 
+ //---------------------------------------------------------------------------
+ // Compilation Checks
+@@ -87,6 +88,7 @@ private:
+ 	XnBool m_bShiftToDepthAllocated;
+ 	OniDepthPixel* m_pShiftToDepthTable;
+ 	OniDepthPixel m_noDepthValue;
++	XnSpeckleFilter m_speckleFilter;
+ };
+ 
+ #endif //__XN_DEPTH_PROCESSOR_H__
+diff --git a/Source/Drivers/PS1080/Sensor/XnSensorDepthStream.cpp b/Source/Drivers/PS1080/Sensor/XnSensorDepthStream.cpp
+index 445eaa9..99832c0 100644
+--- a/Source/Drivers/PS1080/Sensor/XnSensorDepthStream.cpp
++++ b/Source/Drivers/PS1080/Sensor/XnSensorDepthStream.cpp
+@@ -76,6 +76,9 @@ XnSensorDepthStream::XnSensorDepthStream(const XnChar* strName, XnSensorObjects*
+ 	m_GMCDebug(XN_STREAM_PROPERTY_GMC_DEBUG, "GMCDebug", XN_DEPTH_STREAM_DEFAULT_GMC_DEBUG),
+ 	m_WavelengthCorrection(XN_STREAM_PROPERTY_WAVELENGTH_CORRECTION, "WavelengthCorrection", XN_DEPTH_STREAM_DEFAULT_WAVELENGTH_CORRECTION),
+ 	m_WavelengthCorrectionDebug(XN_STREAM_PROPERTY_WAVELENGTH_CORRECTION_DEBUG, "WavelengthCorrectionDebug", XN_DEPTH_STREAM_DEFAULT_WAVELENGTH_CORRECTION_DEBUG),
++	m_SpeckleFilter(XN_STREAM_PROPERTY_SPECKLE_FILTER, "SpeckleFilter", XN_DEPTH_STREAM_SPECKLE_FILTER_AUTO),
++	m_SpeckleMaxDiff(XN_STREAM_PROPERTY_SPECKLE_MAX_DIFF, "SpeckleMaxDiff", 0),
++	m_SpeckleMaxSize(XN_STREAM_PROPERTY_SPECKLE_MAX_SIZE, "SpeckleMaxSize", 0),
+ 	m_depthUtilsHandle(NULL),
+ 	m_hReferenceSizeChangedCallback(NULL)
+ {
+@@ -113,7 +116,8 @@ XnStatus XnSensorDepthStream::Init()
+ 	XN_VALIDATE_ADD_PROPERTIES(this, &m_InputFormat, &m_DepthRegistration, &m_HoleFilter, 
+ 		&m_WhiteBalance, &m_Gain, &m_AGCBin, &m_ActualRead, &m_GMCMode, 
+ 		&m_CloseRange, &m_CroppingMode, &m_RegistrationType, &m_PixelRegistration,
+-		&m_HorizontalFOV, &m_VerticalFOV, &m_GMCDebug, &m_WavelengthCorrection, &m_WavelengthCorrectionDebug);
++		&m_HorizontalFOV, &m_VerticalFOV, &m_GMCDebug, &m_WavelengthCorrection, &m_WavelengthCorrectionDebug,
++		&m_SpeckleFilter, &m_SpeckleMaxDiff, &m_SpeckleMaxSize);
+ 
+ 	// register supported modes
+ 	XnCmosPreset* pSupportedModes = m_Helper.GetPrivateData()->FWInfo.depthModes.GetData();
+@@ -1045,6 +1049,42 @@ OniStatus XnSensorDepthStream::GetSensorCalibrationInfo(void* data, int* pDataSi
+ }
+ 
+ 
++XnBool XnSensorDepthStream::IsSpeckleFilterActive()
++{
++	switch (m_SpeckleFilter.GetValue())
++	{
++	case XN_DEPTH_STREAM_SPECKLE_FILTER_OFF:
++		return FALSE;
++	case XN_DEPTH_STREAM_SPECKLE_FILTER_ON:
++		return TRUE;
++	default:
++		{
++			// Automatic: Orbbec (USB vendor 2bc5) sensors ship with this filter enabled in
++			// their vendor driver; PrimeSense devices never had it.
++			// The USB path is "vvvv/pppp@bus/address" with lowercase hex ids.
++			const XnChar* strPath = m_Helper.GetPrivateData()->pSensor->GetUSBPath();
++			const XnChar strOrbbec[] = "2bc5/";
++			if (strPath == NULL)
++			{
++				return FALSE;
++			}
++			for (XnUInt32 i = 0; i < sizeof(strOrbbec) - 1; ++i)
++			{
++				XnChar c = strPath[i];
++				if (c >= 'A' && c <= 'Z')
++				{
++					c = (XnChar)(c - 'A' + 'a');
++				}
++				if (c != strOrbbec[i])
++				{
++					return FALSE;
++				}
++			}
++			return TRUE;
++		}
++	}
++}
++
+ XnStatus XnSensorDepthStream::ApplyRegistration(OniDepthPixel* pDetphmap)
+ {
+ 	DepthUtilsTranslateDepthMap(m_depthUtilsHandle, pDetphmap);
+diff --git a/Source/Drivers/PS1080/Sensor/XnSensorDepthStream.h b/Source/Drivers/PS1080/Sensor/XnSensorDepthStream.h
+index 3f773d3..1afb53c 100644
+--- a/Source/Drivers/PS1080/Sensor/XnSensorDepthStream.h
++++ b/Source/Drivers/PS1080/Sensor/XnSensorDepthStream.h
+@@ -48,6 +48,9 @@
+ #define XN_DEPTH_STREAM_DEFAULT_WHITE_BALANCE				TRUE
+ #define XN_DEPTH_STREAM_DEFAULT_GAIN_OLD					50
+ #define XN_DEPTH_STREAM_DEFAULT_GMC_MODE					TRUE
++#define XN_DEPTH_STREAM_SPECKLE_FILTER_OFF					0
++#define XN_DEPTH_STREAM_SPECKLE_FILTER_ON					1
++#define XN_DEPTH_STREAM_SPECKLE_FILTER_AUTO					2
+ #define XN_DEPTH_STREAM_DEFAULT_CLOSE_RANGE					FALSE
+ #define XN_DEPTH_STREAM_DEFAULT_SHIFT_MAP_APPENDED			TRUE
+ 
+@@ -184,6 +187,13 @@ private:
+ 	XnActualIntProperty m_WavelengthCorrection;
+ 	XnActualIntProperty m_WavelengthCorrectionDebug;
+ 
++	XnActualIntProperty m_SpeckleFilter;
++	XnActualIntProperty m_SpeckleMaxDiff;
++	XnActualIntProperty m_SpeckleMaxSize;
++
++	/** TRUE when the speckle filter should run on this device (resolves "automatic"). */
++	XnBool IsSpeckleFilterActive();
++
+ 	DepthUtilsHandle m_depthUtilsHandle;
+ 	DepthUtilsSensorCalibrationInfo m_calibrationInfo;
+ 	XnCallbackHandle m_hReferenceSizeChangedCallback;
+diff --git a/Source/Drivers/PS1080/Sensor/XnSpeckleFilter.cpp b/Source/Drivers/PS1080/Sensor/XnSpeckleFilter.cpp
+new file mode 100644
+index 0000000..75db46a
+--- /dev/null
++++ b/Source/Drivers/PS1080/Sensor/XnSpeckleFilter.cpp
+@@ -0,0 +1,136 @@
++// SPDX-License-Identifier: Apache-2.0
++// Speckle removal for the PS1080 depth stream (Fedora openni2 packaging).
++#include "XnSpeckleFilter.h"
++#include <XnOS.h>
++
++XnSpeckleFilter::XnSpeckleFilter() :
++	m_pVisited(NULL),
++	m_pRegion(NULL),
++	m_nCapacity(0)
++{
++}
++
++XnSpeckleFilter::~XnSpeckleFilter()
++{
++	xnOSFree(m_pVisited);
++	xnOSFree(m_pRegion);
++}
++
++void XnSpeckleFilter::GetDefaults(XnUInt32 nWidth, XnUInt32* pnMaxDiff, XnUInt32* pnMaxRegion)
++{
++	// Per-resolution thresholds used by Orbbec's own driver for Astra sensors.
++	if (nWidth == 640)
++	{
++		*pnMaxDiff = 4;
++		*pnMaxRegion = 240;
++	}
++	else if (nWidth == 1280)
++	{
++		*pnMaxDiff = 5;
++		*pnMaxRegion = 4000;
++	}
++	else
++	{
++		*pnMaxDiff = 5;
++		*pnMaxRegion = 90;
++	}
++}
++
++XnBool XnSpeckleFilter::Reserve(XnUInt32 nPixels)
++{
++	if (nPixels <= m_nCapacity)
++	{
++		return TRUE;
++	}
++
++	xnOSFree(m_pVisited);
++	xnOSFree(m_pRegion);
++	m_pVisited = (XnUInt8*)xnOSMalloc(nPixels);
++	m_pRegion = (XnUInt32*)xnOSMalloc(nPixels * sizeof(XnUInt32));
++	if (m_pVisited == NULL || m_pRegion == NULL)
++	{
++		xnOSFree(m_pVisited);
++		xnOSFree(m_pRegion);
++		m_pVisited = NULL;
++		m_pRegion = NULL;
++		m_nCapacity = 0;
++		return FALSE;
++	}
++
++	m_nCapacity = nPixels;
++	return TRUE;
++}
++
++static inline XnBool Joins(OniDepthPixel a, OniDepthPixel b, XnUInt32 nMaxDiff)
++{
++	if (b == 0)
++	{
++		return FALSE;
++	}
++	XnUInt32 diff = (a > b) ? (XnUInt32)(a - b) : (XnUInt32)(b - a);
++	return diff <= nMaxDiff;
++}
++
++XnBool XnSpeckleFilter::Apply(OniDepthPixel* pDepth, XnUInt32 nWidth, XnUInt32 nHeight, XnUInt32 nMaxDiff, XnUInt32 nMaxRegion)
++{
++	const XnUInt32 nPixels = nWidth * nHeight;
++	if (pDepth == NULL || nPixels == 0 || nMaxRegion == 0)
++	{
++		return TRUE;
++	}
++	if (!Reserve(nPixels))
++	{
++		return FALSE;
++	}
++
++	xnOSMemSet(m_pVisited, 0, nPixels);
++
++	for (XnUInt32 nSeed = 0; nSeed < nPixels; ++nSeed)
++	{
++		if (m_pVisited[nSeed] || pDepth[nSeed] == 0)
++		{
++			continue;
++		}
++
++		// Breadth-first growth. Every pixel ever queued stays in m_pRegion[0..nTail),
++		// so once the queue drains the same array lists the whole region.
++		XnUInt32 nHead = 0;
++		XnUInt32 nTail = 0;
++		m_pRegion[nTail++] = nSeed;
++		m_pVisited[nSeed] = 1;
++
++		while (nHead < nTail)
++		{
++			const XnUInt32 p = m_pRegion[nHead++];
++			const XnUInt32 x = p % nWidth;
++			const OniDepthPixel d = pDepth[p];
++
++			XnUInt32 aNeighbours[4];
++			XnUInt32 nNeighbours = 0;
++			if (x > 0)               aNeighbours[nNeighbours++] = p - 1;
++			if (x + 1 < nWidth)      aNeighbours[nNeighbours++] = p + 1;
++			if (p >= nWidth)         aNeighbours[nNeighbours++] = p - nWidth;
++			if (p + nWidth < nPixels) aNeighbours[nNeighbours++] = p + nWidth;
++
++			for (XnUInt32 i = 0; i < nNeighbours; ++i)
++			{
++				const XnUInt32 q = aNeighbours[i];
++				if (!m_pVisited[q] && Joins(d, pDepth[q], nMaxDiff))
++				{
++					m_pVisited[q] = 1;
++					m_pRegion[nTail++] = q;
++				}
++			}
++		}
++
++		if (nTail <= nMaxRegion)
++		{
++			for (XnUInt32 i = 0; i < nTail; ++i)
++			{
++				pDepth[m_pRegion[i]] = 0;
++			}
++		}
++	}
++
++	return TRUE;
++}
+diff --git a/Source/Drivers/PS1080/Sensor/XnSpeckleFilter.h b/Source/Drivers/PS1080/Sensor/XnSpeckleFilter.h
+new file mode 100644
+index 0000000..52dddd0
+--- /dev/null
++++ b/Source/Drivers/PS1080/Sensor/XnSpeckleFilter.h
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: Apache-2.0
++// Speckle removal for the PS1080 depth stream (Fedora openni2 packaging).
++#ifndef XNSPECKLEFILTER_H
++#define XNSPECKLEFILTER_H
++
++#include <XnPlatform.h>
++#include <OniCTypes.h>
++
++/**
++* Removes depth speckles: small islands of valid depth surrounded by holes or by
++* depth that differs too much. Pixels are grouped with their 4-neighbours when
++* both are valid (non-zero) and their values differ by at most maxDiff; every
++* group of at most maxRegion pixels is replaced by 0 (no depth).
++*
++* Structured-light sensors such as the Orbbec Astra produce these islands around
++* object edges and on dark or shiny surfaces.
++*/
++class XnSpeckleFilter
++{
++public:
++	XnSpeckleFilter();
++	~XnSpeckleFilter();
++
++	/** Filters the frame in place. Returns FALSE if the work buffers cannot be allocated. */
++	XnBool Apply(OniDepthPixel* pDepth, XnUInt32 nWidth, XnUInt32 nHeight, XnUInt32 nMaxDiff, XnUInt32 nMaxRegion);
++
++	/** Defaults used for a given frame width when the configuration leaves them at 0. */
++	static void GetDefaults(XnUInt32 nWidth, XnUInt32* pnMaxDiff, XnUInt32* pnMaxRegion);
++
++private:
++	XnBool Reserve(XnUInt32 nPixels);
++
++	XnUInt8* m_pVisited;   // one flag per pixel
++	XnUInt32* m_pRegion;   // pixel indices of the region being grown (also the work queue)
++	XnUInt32 m_nCapacity;
++};
++
++#endif // XNSPECKLEFILTER_H
+-- 
+2.43.0
+

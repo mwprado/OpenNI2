@@ -1,0 +1,30 @@
+From 155efa81e444bbd457c5435c2e5ca474b14e16e4 Mon Sep 17 00:00:00 2001
+From: Moacyr Prado <mwprado@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 22:49:56 -0300
+Subject: [PATCH 1/4] PS1080: recognise the Orbbec Astra Pro depth sensor
+ (2bc5:0403)
+
+The Astra Pro depth sensor uses the PS1080 host protocol, bulk endpoints
+0x81/0x82 and 11-bit packed depth, all of which this driver already
+implements. Only its USB id was missing from the supported product list.
+---
+ Source/Drivers/PS1080/Sensor/XnDeviceEnumeration.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/Source/Drivers/PS1080/Sensor/XnDeviceEnumeration.cpp b/Source/Drivers/PS1080/Sensor/XnDeviceEnumeration.cpp
+index 5cfda9e..d92b094 100644
+--- a/Source/Drivers/PS1080/Sensor/XnDeviceEnumeration.cpp
++++ b/Source/Drivers/PS1080/Sensor/XnDeviceEnumeration.cpp
+@@ -37,6 +37,9 @@ XnDeviceEnumeration::XnUsbId XnDeviceEnumeration::ms_supportedProducts[] =
+ 	{ 0x1D27, 0x0600 },
+ 	{ 0x1D27, 0x0601 },
+ 	{ 0x1D27, 0x0609 },
++	// Orbbec Astra Pro depth sensor. It speaks the PS1080 host protocol over bulk endpoints
++	// (the Linux default). Its colour camera is a separate UVC device (2bc5:0501).
++	{ 0x2BC5, 0x0403 },
+ };
+ 
+ XnUInt32 XnDeviceEnumeration::ms_supportedProductsCount = sizeof(XnDeviceEnumeration::ms_supportedProducts) / sizeof(XnDeviceEnumeration::ms_supportedProducts[0]);
+-- 
+2.43.0
+

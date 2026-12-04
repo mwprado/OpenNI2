@@ -1,0 +1,9 @@
+# OpenNI2 depth sensors: give the logged-in user access (systemd uaccess),
+# instead of the world-writable 0666 mode used by the upstream rules.
+
+# PrimeSense / ASUS Xtion / Kinect-era PS1080 devices
+SUBSYSTEM=="usb", ATTR{idVendor}=="1d27", TAG+="uaccess"
+
+# Orbbec Astra Pro depth sensor (PS1080 protocol).  Its colour camera
+# (2bc5:0501) is a standard UVC webcam and needs no rule.
+SUBSYSTEM=="usb", ATTR{idVendor}=="2bc5", ATTR{idProduct}=="0403", TAG+="uaccess"
