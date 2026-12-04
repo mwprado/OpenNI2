@@ -1,0 +1,232 @@
+From 581b1e9e7d01f5989ffe28357a4fe533c5bef81e Mon Sep 17 00:00:00 2001
+From: Moacyr Prado <mwprado@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 19:35:59 -0300
+Subject: [PATCH 9/9] NiViewer: use the whole screen and centre the pictures
+
+NiViewer laid its pictures out in a fixed 1280x1024 (5:4) space and pinned
+each one to the top-left corner of its area. On a 16:9 screen that left
+bars on both sides, and side by side (the default layout as soon as there
+is a colour stream) put the two pictures in the top half of the space with
+the bottom half empty.
+
+Widen the drawing space to the window's shape when the window is wider
+than 5:4 (it stays 1024 high, so text and the pointer bar keep their
+places), split it into two full-height halves for side by side, and centre
+each picture in its area. Mouse events follow the wider space.
+---
+ Source/Tools/NiViewer/Draw.cpp     | 57 ++++++++++++++++++------------
+ Source/Tools/NiViewer/Draw.h       |  3 ++
+ Source/Tools/NiViewer/NiViewer.cpp | 19 +++++-----
+ 3 files changed, 48 insertions(+), 31 deletions(-)
+
+diff --git a/Source/Tools/NiViewer/Draw.cpp b/Source/Tools/NiViewer/Draw.cpp
+index 9bc75b1..b7a2743 100644
+--- a/Source/Tools/NiViewer/Draw.cpp
++++ b/Source/Tools/NiViewer/Draw.cpp
+@@ -167,6 +167,7 @@ char g_csUserMessage[256];
+ bool g_bFullScreen = true;
+ bool g_bFirstTimeNonFull = true;
+ IntPair g_NonFullWinSize = { WIN_SIZE_X, WIN_SIZE_Y };
++int g_nDrawWidth = WIN_SIZE_X;
+ 
+ // --------------------------------
+ // Textures
+@@ -1228,8 +1229,8 @@ void drawPointerMode(IntPair* pPointer)
+ 		glBegin(GL_QUADS);
+ 		glColor4f(0, 0, 0, 0.7);
+ 		glVertex2i(0, WIN_SIZE_Y); // lower left
+-		glVertex2i(WIN_SIZE_X, WIN_SIZE_Y);
+-		glVertex2i(WIN_SIZE_X, WIN_SIZE_Y - 135);
++		glVertex2i(g_nDrawWidth, WIN_SIZE_Y);
++		glVertex2i(g_nDrawWidth, WIN_SIZE_Y - 135);
+ 		glVertex2i(0, WIN_SIZE_Y - 135);
+ 		glEnd();
+ 
+@@ -1396,7 +1397,7 @@ void drawCenteredMessage(void* font, int y, const char* message, float fRed, flo
+ 	}
+ 	
+ 	XnUInt32 nHeight = 26;
+-	int nXLocation = xnl::Math::Max(0, (WIN_SIZE_X - nMaxLineLength) / 2);
++	int nXLocation = xnl::Math::Max(0, (g_nDrawWidth - nMaxLineLength) / 2);
+ 	int nYLocation = y;
+ 
+ 	// Draw black background
+@@ -1546,8 +1547,8 @@ void drawErrorState()
+ 	glBegin(GL_QUADS);
+ 	glColor4f(0, 0, 0, 0.8);
+ 	glVertex2i(0, 0);
+-	glVertex2i(WIN_SIZE_X, 0);
+-	glVertex2i(WIN_SIZE_X, WIN_SIZE_Y);
++	glVertex2i(g_nDrawWidth, 0);
++	glVertex2i(g_nDrawWidth, WIN_SIZE_Y);
+ 	glVertex2i(0, WIN_SIZE_Y);
+ 	glEnd();
+ 	glDisable(GL_BLEND);
+@@ -1561,9 +1562,9 @@ void drawErrorState()
+ 
+ void drawHelpScreen()
+ {
+-	int nXStartLocation = WIN_SIZE_X/8;
++	int nXStartLocation = g_nDrawWidth/8;
+ 	int nYStartLocation = WIN_SIZE_Y/5;
+-	int nXEndLocation = WIN_SIZE_X*7/8;
++	int nXEndLocation = g_nDrawWidth*7/8;
+ 	int nYEndLocation = WIN_SIZE_Y*4/5;
+ 
+ 	glEnable(GL_BLEND);
+@@ -1594,7 +1595,7 @@ void drawHelpScreen()
+ 	printHelpGroup(nXLocation, &nYLocation, KEYBOARD_GROUP_DEVICE);
+ 
+ 	// print right pane
+-	nXLocation = WIN_SIZE_X/2;
++	nXLocation = g_nDrawWidth/2;
+ 	nYLocation = nYStartLocation;
+ 	printHelpGroup(nXLocation, &nYLocation, KEYBOARD_GROUP_PLAYER);
+ 	printHelpGroup(nXLocation, &nYLocation, KEYBOARD_GROUP_CAPTURE);
+@@ -1655,21 +1656,32 @@ void drawUserInput(bool bCursor)
+ 
+ void fixLocation(IntRect* pLocation, int xRes, int yRes)
+ {
++	// Shrink the location to the picture's aspect ratio, keeping it centred.
++	if (xRes <= 0 || yRes <= 0)
++	{
++		return;
++	}
+ 	double resRatio = (double)xRes / yRes;
++	double width = pLocation->uRight - pLocation->uLeft;
++	double height = pLocation->uTop - pLocation->uBottom;
++	if (width <= 0 || height <= 0)
++	{
++		return;
++	}
+ 
+-	double locationRatio = (pLocation->uRight - pLocation->uLeft) / (pLocation->uTop - pLocation->uBottom);
+-
+-	if (locationRatio > resRatio) 
++	if (width / height > resRatio)
+ 	{
+ 		// location is wider. use height as reference.
+-		double width = (pLocation->uTop - pLocation->uBottom) * resRatio;
+-		pLocation->uRight = (pLocation->uLeft + width);
++		double fitted = height * resRatio;
++		pLocation->uLeft += (int)((width - fitted) / 2);
++		pLocation->uRight = (int)(pLocation->uLeft + fitted);
+ 	}
+-	else if (locationRatio < resRatio)
++	else if (width / height < resRatio)
+ 	{
+ 		// res is wider. use width as reference.
+-		double height = (pLocation->uRight - pLocation->uLeft) / resRatio;
+-		pLocation->uTop = (pLocation->uBottom + height);
++		double fitted = width / resRatio;
++		pLocation->uBottom += (int)((height - fitted) / 2);
++		pLocation->uTop = (int)(pLocation->uBottom + fitted);
+ 	}
+ }
+ 
+@@ -1702,19 +1714,18 @@ void drawFrame()
+ 	g_DrawConfig.DepthLocation.uBottom = 0;
+ 	g_DrawConfig.DepthLocation.uTop = WIN_SIZE_Y - 1;
+ 	g_DrawConfig.DepthLocation.uLeft = 0;
+-	g_DrawConfig.DepthLocation.uRight = WIN_SIZE_X - 1;
++	g_DrawConfig.DepthLocation.uRight = g_nDrawWidth - 1;
+ 
+ 	g_DrawConfig.ColorLocation.uBottom = 0;
+ 	g_DrawConfig.ColorLocation.uTop = WIN_SIZE_Y - 1;
+ 	g_DrawConfig.ColorLocation.uLeft = 0;
+-	g_DrawConfig.ColorLocation.uRight = WIN_SIZE_X - 1;
++	g_DrawConfig.ColorLocation.uRight = g_nDrawWidth - 1;
+ 
+ 	if (g_DrawConfig.Streams.ScreenArrangement == SIDE_BY_SIDE)
+ 	{
+-		g_DrawConfig.DepthLocation.uTop = WIN_SIZE_Y / 2 - 1;
+-		g_DrawConfig.DepthLocation.uRight = WIN_SIZE_X / 2 - 1;
+-		g_DrawConfig.ColorLocation.uTop = WIN_SIZE_Y / 2 - 1;
+-		g_DrawConfig.ColorLocation.uLeft = WIN_SIZE_X / 2;
++		// Left and right halves, full height: fixLocation centres each picture.
++		g_DrawConfig.DepthLocation.uRight = g_nDrawWidth / 2 - 1;
++		g_DrawConfig.ColorLocation.uLeft = g_nDrawWidth / 2;
+ 	}
+ 
+ 	// Texture map init
+@@ -1795,7 +1806,7 @@ void drawFrame()
+ 	glMatrixMode(GL_PROJECTION);
+ 	glPushMatrix();
+ 	glLoadIdentity();
+-	glOrtho(0,WIN_SIZE_X,WIN_SIZE_Y,0,-1.0,1.0);
++	glOrtho(0,g_nDrawWidth,WIN_SIZE_Y,0,-1.0,1.0);
+ 	glDisable(GL_DEPTH_TEST); 
+ 
+ 	if (g_DrawConfig.Streams.Depth.Coloring == CYCLIC_RAINBOW_HISTOGRAM || g_DrawConfig.Streams.Depth.Coloring == LINEAR_HISTOGRAM || g_DrawConfig.bShowPointer)
+diff --git a/Source/Tools/NiViewer/Draw.h b/Source/Tools/NiViewer/Draw.h
+index a808bcc..b5029c9 100644
+--- a/Source/Tools/NiViewer/Draw.h
++++ b/Source/Tools/NiViewer/Draw.h
+@@ -101,6 +101,9 @@ void togglePointerMode(int);
+ void toggleHelpScreen(int);
+ void drawFrame();
+ void windowReshaped(int width, int height);
++// Width of the drawing space: WIN_SIZE_X, or more on screens wider than 5:4
++// (the height is always WIN_SIZE_Y).
++extern int g_nDrawWidth;
+ void setDepthDrawing(int nColoring);
+ void setColorDrawing(int nColoring);
+ void setErrorState(const char* strFormat, ...);
+diff --git a/Source/Tools/NiViewer/NiViewer.cpp b/Source/Tools/NiViewer/NiViewer.cpp
+index 01b9c56..0378f51 100644
+--- a/Source/Tools/NiViewer/NiViewer.cpp
++++ b/Source/Tools/NiViewer/NiViewer.cpp
+@@ -122,17 +122,17 @@ glut_callbacks cb;
+ 
+ IntPair mouseLocation;
+ IntPair windowSize;
+-// Part of the window the WIN_SIZE_X x WIN_SIZE_Y picture is drawn in (see reshapeCallback).
++// Part of the window the g_nDrawWidth x WIN_SIZE_Y picture is drawn in (see reshapeCallback).
+ IntPair viewOrigin = { 0, 0 };
+ IntPair viewSize = { WIN_SIZE_X, WIN_SIZE_Y };
+ 
+ // --------------------------------
+ // Utilities
+ // --------------------------------
+-// Window pixel -> NiViewer's WIN_SIZE_X x WIN_SIZE_Y drawing space.
++// Window pixel -> NiViewer's g_nDrawWidth x WIN_SIZE_Y drawing space.
+ static int windowToPictureX(int x)
+ {
+-	return viewSize.X > 0 ? int((double)(x - viewOrigin.X) / viewSize.X * WIN_SIZE_X) : x;
++	return viewSize.X > 0 ? int((double)(x - viewOrigin.X) / viewSize.X * g_nDrawWidth) : x;
+ }
+ 
+ static int windowToPictureY(int y)
+@@ -185,21 +185,24 @@ void reshapeCallback(int width, int height)
+ 	windowReshaped(width, height);
+ 
+ 	// GLUT only resets the viewport itself when no reshape callback is registered.
+-	// Everything is drawn in a fixed WIN_SIZE_X x WIN_SIZE_Y space, so scale it to
+-	// the window, keeping its aspect ratio (letterboxed), instead of leaving it in
+-	// the corner it had at window creation (e.g. after going full screen).
++	// Everything is drawn in a space WIN_SIZE_Y high. On windows wider than
++	// WIN_SIZE_X:WIN_SIZE_Y (5:4) that space is widened to the window's shape, so
++	// the pictures use the whole screen; on narrower ones it stays WIN_SIZE_X wide
++	// and is letterboxed. Either way it fills the window, centred, instead of
++	// staying in the corner it had at window creation (e.g. after going full screen).
+ 	if (width <= 0 || height <= 0)
+ 	{
+ 		return;
+ 	}
+ 	int viewWidth = width;
+ 	int viewHeight = height;
+-	if ((long long)width * WIN_SIZE_Y > (long long)height * WIN_SIZE_X)
++	if ((long long)width * WIN_SIZE_Y >= (long long)height * WIN_SIZE_X)
+ 	{
+-		viewWidth = (int)((long long)height * WIN_SIZE_X / WIN_SIZE_Y);
++		g_nDrawWidth = (int)((long long)WIN_SIZE_Y * width / height);
+ 	}
+ 	else
+ 	{
++		g_nDrawWidth = WIN_SIZE_X;
+ 		viewHeight = (int)((long long)width * WIN_SIZE_Y / WIN_SIZE_X);
+ 	}
+ 	// glViewport counts from the bottom, mouse events from the top; centred, the
+-- 
+2.43.0
+

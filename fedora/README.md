@@ -79,6 +79,7 @@ precisa do `openni2-devel`.
 | `0006-BuildSystem-let-distributions-build-executables-with.patch` | Tira o runpath `./` dos programas (`NO_LOCAL_RPATH=1`), que o `check-rpaths` do Fedora rejeita |
 | `0007-NiViewer-scale-the-picture-to-the-window-on-reshape.patch` | O NiViewer2 centraliza e amplia a imagem na janela, mantendo a proporção, e o ponteiro vermelho acompanha o mouse (antes desenhava só num canto de 1280×1024) |
 | `0008-PS1080-colour-stream-from-the-Orbbec-Astra-Pro-s-UVC.patch` | A câmera colorida UVC da Astra Pro aparece como o sensor de cor do dispositivo OpenNI2 |
+| `0009-NiViewer-use-the-whole-screen-and-centre-the-picture.patch` | O NiViewer2 usa a largura toda de telas largas (16:9) e centraliza as imagens, também lado a lado |
 
 ### Por que o patch da Astra Pro é tão pequeno
 
