@@ -32,6 +32,8 @@ Patch2:         0003-Core-give-libOpenNI2-the-soname-libOpenNI2.so.0-on-L.patch
 Patch3:         0004-PS1080-optional-depth-speckle-filter-automatic-for-O.patch
 # Link the system libjpeg (libjpeg-turbo) instead of the bundled 6b copy.
 Patch4:         0005-Build-against-the-system-libjpeg-instead-of-the-bund.patch
+# Let NO_LOCAL_RPATH=1 drop the insecure "./" runpath from the executables.
+Patch5:         0006-BuildSystem-let-distributions-build-executables-with.patch
 
 # The upstream x86 build system passes -msse3; Arm needs PLATFORM=Arm and has
 # not been tested.
@@ -103,7 +105,7 @@ export CFLAGS="%{build_cxxflags} -DONI_SYSTEM_CONFIGURATION_FILE=\\\"%{_sysconfd
 export LDFLAGS="%{build_ldflags}"
 
 # Java wrappers and samples are not packaged.
-%make_build ALLOW_WARNINGS=1 \
+%make_build ALLOW_WARNINGS=1 NO_LOCAL_RPATH=1 \
     Source/Core \
     Source/Drivers/PS1080 \
     Source/Drivers/PS1080/PS1080Console \
@@ -162,6 +164,14 @@ install -D -p -m 0644 %{SOURCE1} %{buildroot}%{_udevrulesdir}/60-openni2.rules
 LIB=%{buildroot}%{_libdir}/libOpenNI2.so.%{soversion}
 
 readelf -d ${LIB} | grep -q 'SONAME.*libOpenNI2.so.%{soversion}'
+
+# No runpath in the installed programs (check-rpaths rejects "./").
+for exe in NiViewer2 PS1080Console PSLinkConsole; do
+    if readelf -d %{buildroot}%{_bindir}/${exe} | grep -qE 'RPATH|RUNPATH'; then
+        echo "${exe} still has a runpath" >&2
+        exit 1
+    fi
+done
 
 # JPEG comes from the system library, not from a bundled copy.
 for so in ${LIB} %{buildroot}%{_libdir}/openni2/Drivers/libPS1080.so %{buildroot}%{_libdir}/openni2/Drivers/libOniFile.so; do
@@ -237,3 +247,4 @@ rm -rf ${TMP}
 - Versioned soname libOpenNI2.so.0; udev rules use uaccess
 - Depth speckle filter in the PS1080 driver, automatic for Orbbec sensors
 - Use Fedora's libjpeg-turbo, Mesa GL and freeglut instead of the bundled copies
+- Build the tools without the insecure ./ runpath

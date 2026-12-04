@@ -59,6 +59,7 @@ precisa do `openni2-devel`.
 | `0003-Core-give-libOpenNI2-the-soname-libOpenNI2.so.0-on-L.patch` | Soname versionado, para separar runtime e `-devel` |
 | `0004-PS1080-optional-depth-speckle-filter-automatic-for-O.patch` | Filtro de manchas de profundidade, automático para câmeras Orbbec |
 | `0005-Build-against-the-system-libjpeg-instead-of-the-bund.patch` | Usa a libjpeg do sistema (`libjpeg-turbo`) em vez da cópia embutida |
+| `0006-BuildSystem-let-distributions-build-executables-with.patch` | Tira o runpath `./` dos programas (`NO_LOCAL_RPATH=1`), que o `check-rpaths` do Fedora rejeita |
 
 ### Por que o patch da Astra Pro é tão pequeno
 

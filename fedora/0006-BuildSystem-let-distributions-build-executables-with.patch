@@ -1,0 +1,35 @@
+From ea6918410d80a236cd9b6efdfe206ddaa192cc3a Mon Sep 17 00:00:00 2001
+From: Moacyr Prado <mwprado@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 11:28:57 -0300
+Subject: [PATCH 6/6] BuildSystem: let distributions build executables without the
+ ./ runpath
+
+Executables are linked with -Wl,-rpath ./ so they find the libraries in
+the build output directory. A relative runpath is insecure for programs
+installed system-wide, and Fedora's check-rpaths rejects it. Skip it
+when NO_LOCAL_RPATH=1; the default build is unchanged.
+---
+ ThirdParty/PSCommon/BuildSystem/CommonCppMakefile | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/ThirdParty/PSCommon/BuildSystem/CommonCppMakefile b/ThirdParty/PSCommon/BuildSystem/CommonCppMakefile
+index af28ecc..25756a8 100644
+--- a/ThirdParty/PSCommon/BuildSystem/CommonCppMakefile
++++ b/ThirdParty/PSCommon/BuildSystem/CommonCppMakefile
+@@ -93,8 +93,11 @@ ifneq "$(LIB_NAME)" ""
+ endif
+ ifneq "$(EXE_NAME)" ""
+ 	OUTPUT_NAME = $(EXE_NAME)
+-	# We want the executables to look for the .so's locally first:
+-	LDFLAGS += -Wl,-rpath ./
++	# We want the executables to look for the .so's locally first
++	# (distributions install the libraries system-wide and set NO_LOCAL_RPATH=1):
++	ifneq "$(NO_LOCAL_RPATH)" "1"
++		LDFLAGS += -Wl,-rpath ./
++	endif
+ 	OUTPUT_COMMAND = $(CXX) -o $(OUTPUT_FILE) $(OBJ_FILES) $(LDFLAGS)
+ endif
+ ifneq "$(SLIB_NAME)" ""
+-- 
+2.43.0
+
