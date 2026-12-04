@@ -6,7 +6,7 @@
 
 Name:           openni2
 Version:        2.2.0.33
-Release:        2.git%{shortcommit}%{?dist}
+Release:        3.git%{shortcommit}%{?dist}
 Summary:        Open Natural Interaction 2 runtime for depth sensors
 
 # OpenNI2 and XnLib are Apache-2.0. The bundled libjpeg 6b is removed in
@@ -37,6 +37,9 @@ Patch5:         0006-BuildSystem-let-distributions-build-executables-with.patch
 # NiViewer goes full screen but kept drawing in a 1280x1024 corner, with its
 # pointer away from the mouse.
 Patch6:         0007-NiViewer-scale-the-picture-to-the-window-on-reshape.patch
+# The Astra Pro's colour camera is a separate UVC device: offer it, read via
+# V4L2, as the device's colour sensor.
+Patch7:         0008-PS1080-colour-stream-from-the-Orbbec-Astra-Pro-s-UVC.patch
 
 # The upstream x86 build system passes -msse3; Arm needs PLATFORM=Arm and has
 # not been tested.
@@ -46,6 +49,7 @@ BuildRequires:  gcc-c++
 BuildRequires:  make
 BuildRequires:  libusb1-devel
 BuildRequires:  libjpeg-turbo-devel
+BuildRequires:  kernel-headers
 BuildRequires:  systemd-devel
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  freeglut-devel
@@ -194,6 +198,7 @@ import sys
 data = open(sys.argv[1], "rb").read()
 assert bytes.fromhex("c52b0304") in data, "2bc5:0403 missing from libPS1080.so"
 assert b"SpeckleFilter" in data, "speckle filter property missing from libPS1080.so"
+assert b"OPENNI2_UVC_COLOR" in data, "UVC colour stream missing from libPS1080.so"
 PY
 
 # Initialise OpenNI2 from an ini that points at the packaged drivers: proves
@@ -243,6 +248,10 @@ rm -rf ${TMP}
 
 
 %changelog
+* Fri Dec 04 2026 Moacyr Prado <mwprado@github> - 2.2.0.33-3.git3b787cc
+- PS1080 offers the Astra Pro's UVC camera as its colour sensor (V4L2,
+  YUYV/MJPEG to RGB888), so NiViewer2 and other OpenNI2 programs show colour
+
 * Fri Dec 04 2026 Moacyr Prado <mwprado@github> - 2.2.0.33-2.git3b787cc
 - NiViewer2 scales the picture to the window, centred, instead of a 1280x1024
   corner, and its pointer follows the mouse again

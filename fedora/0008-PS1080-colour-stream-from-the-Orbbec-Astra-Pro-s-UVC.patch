@@ -1,0 +1,1341 @@
+From edce7cc6d49751104d7630f0148b19a659f78bb0 Mon Sep 17 00:00:00 2001
+From: Moacyr Prado <mwprado@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 13:51:14 -0300
+Subject: [PATCH 8/8] PS1080: colour stream from the Orbbec Astra Pro's UVC camera
+
+The Astra Pro's depth sensor (2bc5:0403) has no colour sensor of its own;
+its colour camera is a separate UVC device (2bc5:0501) on the same internal
+USB hub. OpenNI applications therefore saw depth and IR only.
+
+On Linux, when an Orbbec device reports no image support, look in sysfs for
+a V4L2 camera from the same maker on the depth sensor's hub and offer it as
+the device's colour sensor:
+
+- RGB888 at every size and rate the camera has, read as YUYV where
+  available (uncompressed) and as MJPEG otherwise (decoded with libjpeg,
+  which copes with the missing Huffman tables of MJPEG frames), plus YUYV
+  as is; RGB888 640x480 at 30 fps is the default mode;
+- mirroring, and the camera's auto white balance, auto exposure, exposure
+  (in its own 100 us unit) and gain;
+- OPENNI2_UVC_COLOR=0 turns this off, OPENNI2_UVC_COLOR=/dev/videoN picks
+  the node.
+
+Two places assumed every colour stream is the sensor's own and would have
+crashed with this one: frame sync checked the wrong pointer after its
+dynamic_cast, and depth-to-colour conversion cast the colour stream to
+XnOniMapStream. Both now take any stream (frame sync is refused for the
+UVC stream, which the sensor cannot synchronise).
+---
+ .../PS1080/DriverImpl/XnOniDepthStream.cpp    |   10 +-
+ .../Drivers/PS1080/DriverImpl/XnOniDevice.cpp |   65 +-
+ .../Drivers/PS1080/DriverImpl/XnOniDevice.h   |    4 +
+ .../Drivers/PS1080/DriverImpl/XnOniDriver.cpp |    4 +-
+ .../PS1080/DriverImpl/XnOniUvcColorStream.cpp | 1010 +++++++++++++++++
+ .../PS1080/DriverImpl/XnOniUvcColorStream.h   |  106 ++
+ 6 files changed, 1190 insertions(+), 9 deletions(-)
+ create mode 100644 Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.cpp
+ create mode 100644 Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.h
+
+diff --git a/Source/Drivers/PS1080/DriverImpl/XnOniDepthStream.cpp b/Source/Drivers/PS1080/DriverImpl/XnOniDepthStream.cpp
+index b24d3c2..6c0fc0e 100644
+--- a/Source/Drivers/PS1080/DriverImpl/XnOniDepthStream.cpp
++++ b/Source/Drivers/PS1080/DriverImpl/XnOniDepthStream.cpp
+@@ -150,14 +150,12 @@ void XnOniDepthStream::notifyAllProperties()
+ 
+ OniStatus XnOniDepthStream::convertDepthToColorCoordinates(StreamBase* colorStream, int depthX, int depthY, OniDepthPixel depthZ, int* pColorX, int* pColorY)
+ {
+-	// take video mode from the color stream
+-	XnOniMapStream* pColorStream = (XnOniMapStream*)colorStream;
+-
++	// take video mode from the color stream (which need not be one of ours:
++	// it can be the UVC colour stream)
+ 	OniVideoMode videoMode;
+-	XnStatus retVal = pColorStream->GetVideoMode(&videoMode);
+-	if (retVal != XN_STATUS_OK)
++	int videoModeSize = sizeof(videoMode);
++	if (colorStream == NULL || colorStream->getProperty(ONI_STREAM_PROPERTY_VIDEO_MODE, &videoMode, &videoModeSize) != ONI_STATUS_OK)
+ 	{
+-		XN_ASSERT(FALSE);
+ 		return ONI_STATUS_ERROR;
+ 	}
+ 
+diff --git a/Source/Drivers/PS1080/DriverImpl/XnOniDevice.cpp b/Source/Drivers/PS1080/DriverImpl/XnOniDevice.cpp
+index 6ea6e69..a14f543 100644
+--- a/Source/Drivers/PS1080/DriverImpl/XnOniDevice.cpp
++++ b/Source/Drivers/PS1080/DriverImpl/XnOniDevice.cpp
+@@ -26,11 +26,13 @@
+ #include "XnOniDriver.h"
+ #include "../Sensor/XnDeviceEnumeration.h"
+ #include "../DDK/XnPropertySetInternal.h"
++#include <stdlib.h>
++#include <string.h>
+ 
+ //---------------------------------------------------------------------------
+ // XnOniDevice class
+ //---------------------------------------------------------------------------
+-XnOniDevice::XnOniDevice(const XnChar* uri, oni::driver::DriverServices& driverServices, XnOniDriver* pDriver) : m_driverServices(driverServices), m_pDriver(pDriver)
++XnOniDevice::XnOniDevice(const XnChar* uri, oni::driver::DriverServices& driverServices, XnOniDriver* pDriver) : m_numSensors(0), m_driverServices(driverServices), m_pDriver(pDriver), m_pUvcColor(NULL)
+ {
+ 	xnOSMemCopy(&m_info, XnDeviceEnumeration::GetDeviceInfo(uri), sizeof(m_info));
+ }
+@@ -42,9 +44,45 @@ XnOniDevice::~XnOniDevice()
+ 	{
+ 		XN_DELETE_ARR(m_sensors[i].pSupportedVideoModes);
+ 	}
++	XN_DELETE(m_pUvcColor);
+ 	m_sensor.Destroy();
+ }
+ 
++XnBool XnOniDevice::FindUvcColorCamera()
++{
++#ifdef __linux__
++	// OPENNI2_UVC_COLOR=0 turns this off; a /dev/videoN path picks the camera.
++	const char* setting = getenv("OPENNI2_UVC_COLOR");
++	std::vector<std::string> nodes;
++	if (setting != NULL && (strcmp(setting, "0") == 0 || strcmp(setting, "off") == 0))
++	{
++		return FALSE;
++	}
++	if (setting != NULL && setting[0] == '/')
++	{
++		nodes.push_back(setting);
++	}
++	else if (!XnUvcColorCamera::FindCandidates(m_info.uri, nodes))
++	{
++		return FALSE;
++	}
++
++	for (size_t i = 0; i < nodes.size(); ++i)
++	{
++		XnUvcColorCamera* pCamera = XN_NEW(XnUvcColorCamera);
++		if (pCamera != NULL && pCamera->Probe(nodes[i]))
++		{
++			xnLogInfo(XN_MASK_DEVICE_SENSOR, "Colour stream from the UVC camera %s (%u modes)", nodes[i].c_str(), (XnUInt32)pCamera->Modes().size());
++			m_pUvcColor = pCamera;
++			return TRUE;
++		}
++		XN_DELETE(pCamera);
++	}
++	xnLogWarning(XN_MASK_DEVICE_SENSOR, "No usable UVC colour camera found next to %s", m_info.uri);
++#endif
++	return FALSE;
++}
++
+ XnStatus XnOniDevice::FillSupportedVideoModes()
+ {
+ 	XnUInt32 nSupportedModes      = 0;
+@@ -157,6 +195,20 @@ XnStatus XnOniDevice::FillSupportedVideoModes()
+ 		}
+ 		m_sensors[s].numSupportedVideoModes = writeIndex;
+ 	}
++	else if (m_info.usbVendorId == 0x2BC5 && FindUvcColorCamera()) // Orbbec
++	{
++		// No colour in the depth sensor itself: offer the UVC camera beside it.
++		++s;
++		const std::vector<XnUvcVideoMode>& modes = m_pUvcColor->Modes();
++		m_sensors[s].sensorType             = ONI_SENSOR_COLOR;
++		m_sensors[s].numSupportedVideoModes = (int)modes.size();
++		m_sensors[s].pSupportedVideoModes   = XN_NEW_ARR(OniVideoMode, modes.size());
++		XN_VALIDATE_ALLOC_PTR(m_sensors[s].pSupportedVideoModes);
++		for (size_t i = 0; i < modes.size(); ++i)
++		{
++			m_sensors[s].pSupportedVideoModes[i] = modes[i].mode;
++		}
++	}
+ 
+ 	// IR
+ 	++s;
+@@ -263,6 +315,17 @@ oni::driver::StreamBase* XnOniDevice::createStream(OniSensorType sensorType)
+ 	{
+ 		pStream = XN_NEW(XnOniDepthStream, &m_sensor, this);
+ 	}
++#ifdef __linux__
++	else if (sensorType == ONI_SENSOR_COLOR && m_pUvcColor != NULL)
++	{
++		XnOniUvcColorStream* pUvcStream = XN_NEW(XnOniUvcColorStream, m_pUvcColor->Node(), m_pUvcColor->Modes());
++		if (pUvcStream == NULL)
++		{
++			m_driverServices.errorLoggerAppend("XnOniDevice: Can't create the UVC colour stream");
++		}
++		return pUvcStream;
++	}
++#endif
+ 	else if (sensorType == ONI_SENSOR_COLOR)
+ 	{
+ 		pStream = XN_NEW(XnOniColorStream, &m_sensor, this);
+diff --git a/Source/Drivers/PS1080/DriverImpl/XnOniDevice.h b/Source/Drivers/PS1080/DriverImpl/XnOniDevice.h
+index d2ca94e..e59f932 100644
+--- a/Source/Drivers/PS1080/DriverImpl/XnOniDevice.h
++++ b/Source/Drivers/PS1080/DriverImpl/XnOniDevice.h
+@@ -29,6 +29,7 @@
+ #include "XnOniDepthStream.h"
+ #include "XnOniColorStream.h"
+ #include "XnOniIRStream.h"
++#include "XnOniUvcColorStream.h"
+ #include "../Sensor/XnSensor.h"
+ 
+ //---------------------------------------------------------------------------
+@@ -76,6 +77,7 @@ public:
+ 
+ private:
+ 	XnStatus FillSupportedVideoModes();
++	XnBool FindUvcColorCamera();
+ 
+ 	OniDeviceInfo m_info;
+ 	int m_numSensors;
+@@ -83,6 +85,8 @@ private:
+ 	oni::driver::DriverServices& m_driverServices;
+ 	XnSensor m_sensor;
+ 	XnOniDriver* m_pDriver;
++	// Separate UVC colour camera (Orbbec Astra Pro), or NULL.
++	XnUvcColorCamera* m_pUvcColor;
+ };
+ 
+ #endif // __XN_ONI_DEVICE_H__
+diff --git a/Source/Drivers/PS1080/DriverImpl/XnOniDriver.cpp b/Source/Drivers/PS1080/DriverImpl/XnOniDriver.cpp
+index 84c5a69..a10d998 100644
+--- a/Source/Drivers/PS1080/DriverImpl/XnOniDriver.cpp
++++ b/Source/Drivers/PS1080/DriverImpl/XnOniDriver.cpp
+@@ -161,9 +161,9 @@ void* XnOniDriver::enableFrameSync(oni::driver::StreamBase** pStreams, int strea
+ 	for (int i = 0; i < streamCount; ++i)
+ 	{
+ 		XnOniStream* pStream = dynamic_cast<XnOniStream*>(pStreams[i]);
+-		if (pStreams == NULL)
++		if (pStream == NULL)
+ 		{
+-			// Not allowed.
++			// Not allowed (e.g. the UVC colour stream, which the sensor cannot sync).
+ 			return NULL;
+ 		}
+ 
+diff --git a/Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.cpp b/Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.cpp
+new file mode 100644
+index 0000000..a17b28d
+--- /dev/null
++++ b/Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.cpp
+@@ -0,0 +1,1010 @@
++/*
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Colour stream for PS1080-class depth sensors whose colour camera is a
++ * separate UVC device (e.g. the Orbbec Astra Pro). See XnOniUvcColorStream.h.
++ */
++#include "XnOniUvcColorStream.h"
++
++#ifdef __linux__
++
++#include <algorithm>
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <linux/videodev2.h>
++#include <poll.h>
++#include <setjmp.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <jpeglib.h>
++
++//---------------------------------------------------------------------------
++// Helpers
++//---------------------------------------------------------------------------
++static int xioctl(int fd, unsigned long request, void* arg)
++{
++	int r;
++	do
++	{
++		r = ioctl(fd, request, arg);
++	} while (r < 0 && errno == EINTR);
++	return r;
++}
++
++static bool readLine(const std::string& path, std::string& out)
++{
++	FILE* f = fopen(path.c_str(), "r");
++	if (f == NULL)
++	{
++		return false;
++	}
++	char buf[256];
++	bool ok = (fgets(buf, sizeof(buf), f) != NULL);
++	fclose(f);
++	if (!ok)
++	{
++		return false;
++	}
++	out = buf;
++	while (!out.empty() && (out[out.size() - 1] == '\n' || out[out.size() - 1] == '\r' || out[out.size() - 1] == ' '))
++	{
++		out.erase(out.size() - 1);
++	}
++	return true;
++}
++
++static bool readNumber(const std::string& path, int base, unsigned long* pValue)
++{
++	std::string s;
++	if (!readLine(path, s) || s.empty())
++	{
++		return false;
++	}
++	char* end = NULL;
++	*pValue = strtoul(s.c_str(), &end, base);
++	return end != s.c_str();
++}
++
++static std::string resolve(const std::string& path)
++{
++	char buf[PATH_MAX];
++	if (realpath(path.c_str(), buf) == NULL)
++	{
++		return std::string();
++	}
++	return buf;
++}
++
++static std::string parentOf(const std::string& path)
++{
++	size_t slash = path.rfind('/');
++	return (slash == std::string::npos || slash == 0) ? std::string() : path.substr(0, slash);
++}
++
++static bool listDir(const std::string& path, std::vector<std::string>& names)
++{
++	DIR* dir = opendir(path.c_str());
++	if (dir == NULL)
++	{
++		return false;
++	}
++	struct dirent* entry;
++	while ((entry = readdir(dir)) != NULL)
++	{
++		if (entry->d_name[0] != '.')
++		{
++			names.push_back(entry->d_name);
++		}
++	}
++	closedir(dir);
++	std::sort(names.begin(), names.end());
++	return true;
++}
++
++//---------------------------------------------------------------------------
++// XnUvcColorCamera
++//---------------------------------------------------------------------------
++bool XnUvcColorCamera::FindCandidates(const char* uri, std::vector<std::string>& nodes, const char* sysfsRoot, const char* devRoot)
++{
++	nodes.clear();
++
++	unsigned int vendor = 0, product = 0, bus = 0, address = 0;
++	if (uri == NULL || sscanf(uri, "%x/%x@%u/%u", &vendor, &product, &bus, &address) != 4)
++	{
++		return false;
++	}
++
++	// The depth sensor's own USB device, and the hub it hangs from.
++	const std::string usbDevices = std::string(sysfsRoot) + "/bus/usb/devices";
++	std::vector<std::string> names;
++	if (!listDir(usbDevices, names))
++	{
++		return false;
++	}
++	std::string hub;
++	for (size_t i = 0; i < names.size(); ++i)
++	{
++		if (names[i].find(':') != std::string::npos)
++		{
++			continue; // an interface, not a device
++		}
++		const std::string dev = usbDevices + "/" + names[i];
++		unsigned long busnum = 0, devnum = 0;
++		if (readNumber(dev + "/busnum", 10, &busnum) && readNumber(dev + "/devnum", 10, &devnum) &&
++			busnum == bus && devnum == address)
++		{
++			hub = parentOf(resolve(dev));
++			break;
++		}
++	}
++	if (hub.empty())
++	{
++		return false;
++	}
++
++	// V4L2 nodes of cameras from the same maker: first those on the same hub
++	// (the colour half of this very sensor), then any other.
++	struct Candidate
++	{
++		bool sibling;
++		unsigned long index;
++		std::string name;
++	};
++	std::vector<Candidate> found;
++	const std::string v4l = std::string(sysfsRoot) + "/class/video4linux";
++	names.clear();
++	listDir(v4l, names);
++	for (size_t i = 0; i < names.size(); ++i)
++	{
++		if (names[i].compare(0, 5, "video") != 0)
++		{
++			continue;
++		}
++		const std::string iface = resolve(v4l + "/" + names[i] + "/device");
++		const std::string usbDevice = parentOf(iface);
++		unsigned long nodeVendor = 0;
++		if (usbDevice.empty() || !readNumber(usbDevice + "/idVendor", 16, &nodeVendor) || nodeVendor != vendor)
++		{
++			continue;
++		}
++		Candidate c;
++		c.sibling = (parentOf(usbDevice) == hub);
++		c.index = 0; // 0 is the picture, higher indices are metadata nodes
++		readNumber(v4l + "/" + names[i] + "/index", 10, &c.index);
++		c.name = names[i];
++		found.push_back(c);
++	}
++	struct Order
++	{
++		static int number(const std::string& name) { return atoi(name.c_str() + 5); }
++		bool operator()(const Candidate& a, const Candidate& b) const
++		{
++			if (a.sibling != b.sibling) return a.sibling;
++			if (a.index != b.index) return a.index < b.index;
++			return number(a.name) < number(b.name);
++		}
++	};
++	std::stable_sort(found.begin(), found.end(), Order());
++	for (size_t i = 0; i < found.size(); ++i)
++	{
++		nodes.push_back(std::string(devRoot) + "/" + found[i].name);
++	}
++	return !nodes.empty();
++}
++
++void XnUvcColorCamera::BuildModes(const std::vector<XnUvcVideoMode>& native, std::vector<XnUvcVideoMode>& modes)
++{
++	modes.clear();
++
++	// RGB888 at every size and rate, read as YUYV where the camera has it
++	// (uncompressed) and as MJPEG otherwise.
++	for (size_t i = 0; i < native.size(); ++i)
++	{
++		const XnUvcVideoMode& n = native[i];
++		if (n.fourcc != V4L2_PIX_FMT_YUYV && n.fourcc != V4L2_PIX_FMT_MJPEG)
++		{
++			continue;
++		}
++		bool known = false;
++		for (size_t j = 0; j < modes.size(); ++j)
++		{
++			OniVideoMode& m = modes[j].mode;
++			if (m.resolutionX == n.mode.resolutionX && m.resolutionY == n.mode.resolutionY && m.fps == n.mode.fps)
++			{
++				known = true;
++				if (n.fourcc == V4L2_PIX_FMT_YUYV)
++				{
++					modes[j].fourcc = V4L2_PIX_FMT_YUYV;
++				}
++			}
++		}
++		if (!known)
++		{
++			XnUvcVideoMode m = n;
++			m.mode.pixelFormat = ONI_PIXEL_FORMAT_RGB888;
++			modes.push_back(m);
++		}
++	}
++
++	// YUYV as the camera sends it.
++	for (size_t i = 0; i < native.size(); ++i)
++	{
++		if (native[i].fourcc == V4L2_PIX_FMT_YUYV && native[i].mode.resolutionX % 2 == 0)
++		{
++			XnUvcVideoMode m = native[i];
++			m.mode.pixelFormat = ONI_PIXEL_FORMAT_YUYV;
++			modes.push_back(m);
++		}
++	}
++
++	// RGB888 640x480 at 30 fps first: the default mode, like the other sensors.
++	struct Order
++	{
++		static int rank(const XnUvcVideoMode& m)
++		{
++			return (m.mode.pixelFormat == ONI_PIXEL_FORMAT_RGB888 ? 0 : 2) +
++				((m.mode.resolutionX == 640 && m.mode.resolutionY == 480 && m.mode.fps == 30) ? 0 : 1);
++		}
++		bool operator()(const XnUvcVideoMode& a, const XnUvcVideoMode& b) const
++		{
++			if (rank(a) != rank(b)) return rank(a) < rank(b);
++			long pa = (long)a.mode.resolutionX * a.mode.resolutionY;
++			long pb = (long)b.mode.resolutionX * b.mode.resolutionY;
++			if (pa != pb) return pa < pb;
++			return a.mode.fps < b.mode.fps;
++		}
++	};
++	std::stable_sort(modes.begin(), modes.end(), Order());
++}
++
++bool XnUvcColorCamera::Probe(const std::string& node)
++{
++	int fd = open(node.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
++	if (fd < 0)
++	{
++		return false;
++	}
++
++	struct v4l2_capability cap;
++	memset(&cap, 0, sizeof(cap));
++	if (xioctl(fd, VIDIOC_QUERYCAP, &cap) < 0)
++	{
++		close(fd);
++		return false;
++	}
++	uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
++	if ((caps & V4L2_CAP_VIDEO_CAPTURE) == 0 || (caps & V4L2_CAP_STREAMING) == 0)
++	{
++		close(fd);
++		return false;
++	}
++
++	std::vector<XnUvcVideoMode> native;
++	for (uint32_t f = 0; ; ++f)
++	{
++		struct v4l2_fmtdesc desc;
++		memset(&desc, 0, sizeof(desc));
++		desc.index = f;
++		desc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++		if (xioctl(fd, VIDIOC_ENUM_FMT, &desc) < 0)
++		{
++			break;
++		}
++		if (desc.pixelformat != V4L2_PIX_FMT_YUYV && desc.pixelformat != V4L2_PIX_FMT_MJPEG)
++		{
++			continue;
++		}
++		for (uint32_t s = 0; ; ++s)
++		{
++			struct v4l2_frmsizeenum size;
++			memset(&size, 0, sizeof(size));
++			size.index = s;
++			size.pixel_format = desc.pixelformat;
++			if (xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &size) < 0 || size.type != V4L2_FRMSIZE_TYPE_DISCRETE)
++			{
++				break;
++			}
++			for (uint32_t r = 0; ; ++r)
++			{
++				struct v4l2_frmivalenum ival;
++				memset(&ival, 0, sizeof(ival));
++				ival.index = r;
++				ival.pixel_format = desc.pixelformat;
++				ival.width = size.discrete.width;
++				ival.height = size.discrete.height;
++				if (xioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &ival) < 0 || ival.type != V4L2_FRMIVAL_TYPE_DISCRETE)
++				{
++					break;
++				}
++				if (ival.discrete.numerator == 0)
++				{
++					continue;
++				}
++				XnUvcVideoMode m;
++				memset(&m, 0, sizeof(m));
++				m.fourcc = desc.pixelformat;
++				m.mode.resolutionX = (int)size.discrete.width;
++				m.mode.resolutionY = (int)size.discrete.height;
++				m.mode.fps = (int)((ival.discrete.denominator + ival.discrete.numerator / 2) / ival.discrete.numerator);
++				native.push_back(m);
++			}
++		}
++	}
++	close(fd);
++
++	BuildModes(native, m_modes);
++	if (m_modes.empty())
++	{
++		return false;
++	}
++	m_node = node;
++	return true;
++}
++
++//---------------------------------------------------------------------------
++// Pixel conversion
++//---------------------------------------------------------------------------
++static inline uint8_t clamp8(int v)
++{
++	return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
++}
++
++static inline void yuvToRgb(int y, int u, int v, uint8_t* rgb)
++{
++	const int c = 298 * (y - 16) + 128;
++	const int d = u - 128;
++	const int e = v - 128;
++	rgb[0] = clamp8((c + 409 * e) >> 8);
++	rgb[1] = clamp8((c - 100 * d - 208 * e) >> 8);
++	rgb[2] = clamp8((c + 516 * d) >> 8);
++}
++
++void xnuvc::YuyvToRgb(const uint8_t* src, int width, int height, int srcStride, uint8_t* dst, bool mirror)
++{
++	for (int y = 0; y < height; ++y)
++	{
++		const uint8_t* s = src + (size_t)y * srcStride;
++		uint8_t* row = dst + (size_t)y * width * 3;
++		for (int x = 0; x + 1 < width; x += 2, s += 4)
++		{
++			const int x0 = mirror ? width - 1 - x : x;
++			const int x1 = mirror ? width - 2 - x : x + 1;
++			yuvToRgb(s[0], s[1], s[3], row + x0 * 3);
++			yuvToRgb(s[2], s[1], s[3], row + x1 * 3);
++		}
++	}
++}
++
++void xnuvc::YuyvCopy(const uint8_t* src, int width, int height, int srcStride, uint8_t* dst, bool mirror)
++{
++	const int pairs = width / 2;
++	for (int y = 0; y < height; ++y)
++	{
++		const uint8_t* s = src + (size_t)y * srcStride;
++		uint8_t* d = dst + (size_t)y * width * 2;
++		if (!mirror)
++		{
++			memcpy(d, s, (size_t)width * 2);
++			continue;
++		}
++		for (int p = 0; p < pairs; ++p)
++		{
++			const uint8_t* in = s + p * 4;
++			uint8_t* out = d + (pairs - 1 - p) * 4;
++			out[0] = in[2];
++			out[1] = in[1];
++			out[2] = in[0];
++			out[3] = in[3];
++		}
++	}
++}
++
++namespace
++{
++	struct JpegError
++	{
++		struct jpeg_error_mgr mgr;
++		jmp_buf jump;
++	};
++
++	void jpegErrorExit(j_common_ptr cinfo)
++	{
++		longjmp(((JpegError*)cinfo->err)->jump, 1);
++	}
++
++	void jpegQuiet(j_common_ptr /*cinfo*/, int /*level*/)
++	{
++	}
++}
++
++bool xnuvc::MjpegToRgb(const uint8_t* src, size_t size, int width, int height, uint8_t* dst, bool mirror)
++{
++	if (src == NULL || size < 4 || src[0] != 0xFF || src[1] != 0xD8)
++	{
++		return false;
++	}
++
++	struct jpeg_decompress_struct cinfo;
++	JpegError err;
++	cinfo.err = jpeg_std_error(&err.mgr);
++	err.mgr.error_exit = jpegErrorExit;
++	err.mgr.emit_message = jpegQuiet;
++	if (setjmp(err.jump))
++	{
++		jpeg_destroy_decompress(&cinfo);
++		return false;
++	}
++
++	jpeg_create_decompress(&cinfo);
++	jpeg_mem_src(&cinfo, (unsigned char*)src, (unsigned long)size);
++	if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK)
++	{
++		jpeg_destroy_decompress(&cinfo);
++		return false;
++	}
++	cinfo.out_color_space = JCS_RGB;
++	jpeg_start_decompress(&cinfo);
++	if ((int)cinfo.output_width != width || (int)cinfo.output_height != height || cinfo.output_components != 3)
++	{
++		jpeg_destroy_decompress(&cinfo);
++		return false;
++	}
++	while (cinfo.output_scanline < cinfo.output_height)
++	{
++		uint8_t* row = dst + (size_t)cinfo.output_scanline * width * 3;
++		JSAMPROW rows[1] = { row };
++		jpeg_read_scanlines(&cinfo, rows, 1);
++		if (mirror)
++		{
++			for (int a = 0, b = width - 1; a < b; ++a, --b)
++			{
++				for (int c = 0; c < 3; ++c)
++				{
++					uint8_t t = row[a * 3 + c];
++					row[a * 3 + c] = row[b * 3 + c];
++					row[b * 3 + c] = t;
++				}
++			}
++		}
++	}
++	jpeg_finish_decompress(&cinfo);
++	jpeg_destroy_decompress(&cinfo);
++	return true;
++}
++
++//---------------------------------------------------------------------------
++// XnOniUvcColorStream
++//---------------------------------------------------------------------------
++XnOniUvcColorStream::XnOniUvcColorStream(const std::string& node, const std::vector<XnUvcVideoMode>& modes) :
++	m_node(node),
++	m_modes(modes),
++	m_currentMode(0),
++	m_mirror(false),
++	m_running(false),
++	m_fd(-1),
++	m_bytesPerLine(0),
++	m_frameIndex(0)
++{
++}
++
++XnOniUvcColorStream::~XnOniUvcColorStream()
++{
++	stop();
++}
++
++static int bytesPerPixel(const OniVideoMode& mode)
++{
++	return mode.pixelFormat == ONI_PIXEL_FORMAT_YUYV ? 2 : 3;
++}
++
++int XnOniUvcColorStream::getRequiredFrameSize()
++{
++	const OniVideoMode& m = m_modes[m_currentMode].mode;
++	return m.resolutionX * m.resolutionY * bytesPerPixel(m);
++}
++
++int XnOniUvcColorStream::FindMode(const OniVideoMode& mode) const
++{
++	for (size_t i = 0; i < m_modes.size(); ++i)
++	{
++		const OniVideoMode& m = m_modes[i].mode;
++		if (m.pixelFormat == mode.pixelFormat && m.resolutionX == mode.resolutionX &&
++			m.resolutionY == mode.resolutionY && m.fps == mode.fps)
++		{
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++bool XnOniUvcColorStream::OpenCapture()
++{
++	const XnUvcVideoMode& m = m_modes[m_currentMode];
++
++	m_fd = open(m_node.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
++	if (m_fd < 0)
++	{
++		return false;
++	}
++
++	struct v4l2_format fmt;
++	memset(&fmt, 0, sizeof(fmt));
++	fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	fmt.fmt.pix.width = m.mode.resolutionX;
++	fmt.fmt.pix.height = m.mode.resolutionY;
++	fmt.fmt.pix.pixelformat = m.fourcc;
++	fmt.fmt.pix.field = V4L2_FIELD_ANY;
++	if (xioctl(m_fd, VIDIOC_S_FMT, &fmt) < 0 || (int)fmt.fmt.pix.width != m.mode.resolutionX ||
++		(int)fmt.fmt.pix.height != m.mode.resolutionY || fmt.fmt.pix.pixelformat != m.fourcc)
++	{
++		CloseCapture();
++		return false;
++	}
++	m_bytesPerLine = fmt.fmt.pix.bytesperline != 0 ? (int)fmt.fmt.pix.bytesperline : m.mode.resolutionX * 2;
++
++	struct v4l2_streamparm parm;
++	memset(&parm, 0, sizeof(parm));
++	parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	parm.parm.capture.timeperframe.numerator = 1;
++	parm.parm.capture.timeperframe.denominator = m.mode.fps;
++	xioctl(m_fd, VIDIOC_S_PARM, &parm); // best effort: the format already implies a rate
++
++	struct v4l2_requestbuffers req;
++	memset(&req, 0, sizeof(req));
++	req.count = 4;
++	req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	req.memory = V4L2_MEMORY_MMAP;
++	if (xioctl(m_fd, VIDIOC_REQBUFS, &req) < 0 || req.count < 2)
++	{
++		CloseCapture();
++		return false;
++	}
++	for (uint32_t i = 0; i < req.count; ++i)
++	{
++		struct v4l2_buffer buf;
++		memset(&buf, 0, sizeof(buf));
++		buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++		buf.memory = V4L2_MEMORY_MMAP;
++		buf.index = i;
++		if (xioctl(m_fd, VIDIOC_QUERYBUF, &buf) < 0)
++		{
++			CloseCapture();
++			return false;
++		}
++		Buffer b;
++		b.length = buf.length;
++		b.start = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, m_fd, buf.m.offset);
++		if (b.start == MAP_FAILED)
++		{
++			CloseCapture();
++			return false;
++		}
++		m_buffers.push_back(b);
++		if (xioctl(m_fd, VIDIOC_QBUF, &buf) < 0)
++		{
++			CloseCapture();
++			return false;
++		}
++	}
++
++	int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	if (xioctl(m_fd, VIDIOC_STREAMON, &type) < 0)
++	{
++		CloseCapture();
++		return false;
++	}
++	return true;
++}
++
++void XnOniUvcColorStream::CloseCapture()
++{
++	if (m_fd < 0)
++	{
++		return;
++	}
++	int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	xioctl(m_fd, VIDIOC_STREAMOFF, &type);
++	for (size_t i = 0; i < m_buffers.size(); ++i)
++	{
++		munmap(m_buffers[i].start, m_buffers[i].length);
++	}
++	m_buffers.clear();
++	struct v4l2_requestbuffers req;
++	memset(&req, 0, sizeof(req));
++	req.count = 0;
++	req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	req.memory = V4L2_MEMORY_MMAP;
++	xioctl(m_fd, VIDIOC_REQBUFS, &req);
++	close(m_fd);
++	m_fd = -1;
++}
++
++OniStatus XnOniUvcColorStream::start()
++{
++	std::lock_guard<std::mutex> guard(m_lock);
++	if (m_running)
++	{
++		return ONI_STATUS_OK;
++	}
++	if (!OpenCapture())
++	{
++		return ONI_STATUS_ERROR;
++	}
++	m_running = true;
++	m_thread = std::thread(&XnOniUvcColorStream::CaptureLoop, this);
++	return ONI_STATUS_OK;
++}
++
++void XnOniUvcColorStream::stop()
++{
++	std::lock_guard<std::mutex> guard(m_lock);
++	if (!m_running && !m_thread.joinable())
++	{
++		return;
++	}
++	m_running = false;
++	if (m_thread.joinable())
++	{
++		m_thread.join();
++	}
++	CloseCapture();
++}
++
++void XnOniUvcColorStream::CaptureLoop()
++{
++	while (m_running)
++	{
++		struct pollfd p;
++		p.fd = m_fd;
++		p.events = POLLIN;
++		p.revents = 0;
++		int r = poll(&p, 1, 200);
++		if (r < 0)
++		{
++			if (errno == EINTR)
++			{
++				continue;
++			}
++			break;
++		}
++		if (r == 0)
++		{
++			continue;
++		}
++		if (p.revents & (POLLERR | POLLHUP | POLLNVAL))
++		{
++			break; // unplugged
++		}
++
++		struct v4l2_buffer buf;
++		memset(&buf, 0, sizeof(buf));
++		buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++		buf.memory = V4L2_MEMORY_MMAP;
++		if (xioctl(m_fd, VIDIOC_DQBUF, &buf) < 0)
++		{
++			if (errno == EAGAIN)
++			{
++				continue;
++			}
++			break;
++		}
++		if ((buf.flags & V4L2_BUF_FLAG_ERROR) == 0 && buf.index < m_buffers.size())
++		{
++			const uint64_t timestamp = (uint64_t)buf.timestamp.tv_sec * 1000000ULL + (uint64_t)buf.timestamp.tv_usec;
++			Deliver((const uint8_t*)m_buffers[buf.index].start, buf.bytesused, timestamp);
++		}
++		xioctl(m_fd, VIDIOC_QBUF, &buf);
++	}
++}
++
++void XnOniUvcColorStream::Deliver(const uint8_t* data, size_t size, uint64_t timestampUs)
++{
++	const XnUvcVideoMode& m = m_modes[m_currentMode];
++	const int width = m.mode.resolutionX;
++	const int height = m.mode.resolutionY;
++	const int bpp = bytesPerPixel(m.mode);
++
++	OniFrame* pFrame = getServices().acquireFrame();
++	if (pFrame == NULL)
++	{
++		return;
++	}
++
++	const bool mirror = m_mirror;
++	uint8_t* out = (uint8_t*)pFrame->data;
++	bool ok = pFrame->dataSize >= width * height * bpp;
++	if (ok)
++	{
++		if (m.fourcc == V4L2_PIX_FMT_MJPEG)
++		{
++			ok = xnuvc::MjpegToRgb(data, size, width, height, out, mirror);
++		}
++		else if (size < (size_t)m_bytesPerLine * (height - 1) + (size_t)width * 2)
++		{
++			ok = false; // short frame
++		}
++		else if (m.mode.pixelFormat == ONI_PIXEL_FORMAT_YUYV)
++		{
++			xnuvc::YuyvCopy(data, width, height, m_bytesPerLine, out, mirror);
++		}
++		else
++		{
++			xnuvc::YuyvToRgb(data, width, height, m_bytesPerLine, out, mirror);
++		}
++	}
++
++	if (ok)
++	{
++		pFrame->sensorType = ONI_SENSOR_COLOR;
++		pFrame->timestamp = timestampUs;
++		pFrame->frameIndex = ++m_frameIndex;
++		pFrame->videoMode = m.mode;
++		pFrame->width = width;
++		pFrame->height = height;
++		pFrame->croppingEnabled = FALSE;
++		pFrame->cropOriginX = 0;
++		pFrame->cropOriginY = 0;
++		pFrame->stride = width * bpp;
++		raiseNewFrame(pFrame);
++	}
++	getServices().releaseFrame(pFrame);
++}
++
++bool XnOniUvcColorStream::ControlFd(int* pFd, bool* pTemporary)
++{
++	if (m_fd >= 0)
++	{
++		*pFd = m_fd;
++		*pTemporary = false;
++		return true;
++	}
++	*pFd = open(m_node.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
++	*pTemporary = true;
++	return *pFd >= 0;
++}
++
++OniStatus XnOniUvcColorStream::GetControl(uint32_t id, int* pValue)
++{
++	int fd;
++	bool temporary;
++	if (!ControlFd(&fd, &temporary))
++	{
++		return ONI_STATUS_ERROR;
++	}
++	struct v4l2_control c;
++	c.id = id;
++	c.value = 0;
++	int r = xioctl(fd, VIDIOC_G_CTRL, &c);
++	if (temporary)
++	{
++		close(fd);
++	}
++	if (r < 0)
++	{
++		return ONI_STATUS_NOT_SUPPORTED;
++	}
++	*pValue = c.value;
++	return ONI_STATUS_OK;
++}
++
++OniStatus XnOniUvcColorStream::SetControl(uint32_t id, int value)
++{
++	int fd;
++	bool temporary;
++	if (!ControlFd(&fd, &temporary))
++	{
++		return ONI_STATUS_ERROR;
++	}
++	struct v4l2_control c;
++	c.id = id;
++	c.value = value;
++	int r = xioctl(fd, VIDIOC_S_CTRL, &c);
++	if (temporary)
++	{
++		close(fd);
++	}
++	return r < 0 ? ONI_STATUS_NOT_SUPPORTED : ONI_STATUS_OK;
++}
++
++OniBool XnOniUvcColorStream::isPropertySupported(int propertyId)
++{
++	switch (propertyId)
++	{
++	case ONI_STREAM_PROPERTY_VIDEO_MODE:
++	case ONI_STREAM_PROPERTY_MIRRORING:
++	case ONI_STREAM_PROPERTY_CROPPING:
++	case ONI_STREAM_PROPERTY_STRIDE:
++	case ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE:
++	case ONI_STREAM_PROPERTY_AUTO_EXPOSURE:
++	case ONI_STREAM_PROPERTY_EXPOSURE:
++	case ONI_STREAM_PROPERTY_GAIN:
++		return TRUE;
++	default:
++		return FALSE;
++	}
++}
++
++OniStatus XnOniUvcColorStream::getProperty(int propertyId, void* data, int* pDataSize)
++{
++	switch (propertyId)
++	{
++	case ONI_STREAM_PROPERTY_VIDEO_MODE:
++		if (*pDataSize != (int)sizeof(OniVideoMode))
++		{
++			return ONI_STATUS_BAD_PARAMETER;
++		}
++		*(OniVideoMode*)data = m_modes[m_currentMode].mode;
++		return ONI_STATUS_OK;
++
++	case ONI_STREAM_PROPERTY_MIRRORING:
++		if (*pDataSize != (int)sizeof(OniBool))
++		{
++			return ONI_STATUS_BAD_PARAMETER;
++		}
++		*(OniBool*)data = m_mirror ? TRUE : FALSE;
++		return ONI_STATUS_OK;
++
++	case ONI_STREAM_PROPERTY_CROPPING:
++		if (*pDataSize != (int)sizeof(OniCropping))
++		{
++			return ONI_STATUS_BAD_PARAMETER;
++		}
++		memset(data, 0, sizeof(OniCropping));
++		return ONI_STATUS_OK;
++
++	case ONI_STREAM_PROPERTY_STRIDE:
++		if (*pDataSize != (int)sizeof(int))
++		{
++			return ONI_STATUS_BAD_PARAMETER;
++		}
++		*(int*)data = m_modes[m_currentMode].mode.resolutionX * bytesPerPixel(m_modes[m_currentMode].mode);
++		return ONI_STATUS_OK;
++
++	case ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE:
++	case ONI_STREAM_PROPERTY_AUTO_EXPOSURE:
++	{
++		if (*pDataSize != (int)sizeof(OniBool))
++		{
++			return ONI_STATUS_BAD_PARAMETER;
++		}
++		int value = 0;
++		OniStatus rc;
++		if (propertyId == ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE)
++		{
++			rc = GetControl(V4L2_CID_AUTO_WHITE_BALANCE, &value);
++		}
++		else
++		{
++			rc = GetControl(V4L2_CID_EXPOSURE_AUTO, &value);
++			value = (value != V4L2_EXPOSURE_MANUAL);
++		}
++		if (rc == ONI_STATUS_OK)
++		{
++			*(OniBool*)data = value ? TRUE : FALSE;
++		}
++		return rc;
++	}
++
++	case ONI_STREAM_PROPERTY_EXPOSURE: // the camera's own unit: 100 us
++	case ONI_STREAM_PROPERTY_GAIN:
++	{
++		if (*pDataSize != (int)sizeof(int))
++		{
++			return ONI_STATUS_BAD_PARAMETER;
++		}
++		return GetControl(propertyId == ONI_STREAM_PROPERTY_EXPOSURE ? V4L2_CID_EXPOSURE_ABSOLUTE : V4L2_CID_GAIN, (int*)data);
++	}
++
++	default:
++		return ONI_STATUS_NOT_SUPPORTED;
++	}
++}
++
++OniStatus XnOniUvcColorStream::setProperty(int propertyId, const void* data, int dataSize)
++{
++	switch (propertyId)
++	{
++	case ONI_STREAM_PROPERTY_VIDEO_MODE:
++	{
++		if (dataSize != (int)sizeof(OniVideoMode))
++		{
++			return ONI_STATUS_BAD_PARAMETER;
++		}
++		int index = FindMode(*(const OniVideoMode*)data);
++		if (index < 0)
++		{
++			return ONI_STATUS_NOT_SUPPORTED;
++		}
++		if (index == m_currentMode)
++		{
++			return ONI_STATUS_OK;
++		}
++		if (!m_running)
++		{
++			m_currentMode = index;
++			return ONI_STATUS_OK;
++		}
++		// Running: only if the frames OpenNI already allocated are big enough.
++		const int previous = m_currentMode;
++		const OniVideoMode& next = m_modes[index].mode;
++		if (next.resolutionX * next.resolutionY * bytesPerPixel(next) > getRequiredFrameSize())
++		{
++			return ONI_STATUS_OUT_OF_FLOW;
++		}
++		stop();
++		m_currentMode = index;
++		if (start() != ONI_STATUS_OK)
++		{
++			m_currentMode = previous;
++			start();
++			return ONI_STATUS_ERROR;
++		}
++		return ONI_STATUS_OK;
++	}
++
++	case ONI_STREAM_PROPERTY_MIRRORING:
++		if (dataSize != (int)sizeof(OniBool))
++		{
++			return ONI_STATUS_BAD_PARAMETER;
++		}
++		m_mirror = (*(const OniBool*)data) ? true : false;
++		return ONI_STATUS_OK;
++
++	case ONI_STREAM_PROPERTY_CROPPING:
++		if (dataSize != (int)sizeof(OniCropping))
++		{
++			return ONI_STATUS_BAD_PARAMETER;
++		}
++		return ((const OniCropping*)data)->enabled ? ONI_STATUS_NOT_SUPPORTED : ONI_STATUS_OK;
++
++	case ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE:
++		if (dataSize != (int)sizeof(OniBool))
++		{
++			return ONI_STATUS_BAD_PARAMETER;
++		}
++		return SetControl(V4L2_CID_AUTO_WHITE_BALANCE, (*(const OniBool*)data) ? 1 : 0);
++
++	case ONI_STREAM_PROPERTY_AUTO_EXPOSURE:
++		if (dataSize != (int)sizeof(OniBool))
++		{
++			return ONI_STATUS_BAD_PARAMETER;
++		}
++		if (*(const OniBool*)data)
++		{
++			// UVC cameras usually call their automatic mode "aperture priority".
++			if (SetControl(V4L2_CID_EXPOSURE_AUTO, V4L2_EXPOSURE_APERTURE_PRIORITY) == ONI_STATUS_OK)
++			{
++				return ONI_STATUS_OK;
++			}
++			return SetControl(V4L2_CID_EXPOSURE_AUTO, V4L2_EXPOSURE_AUTO);
++		}
++		return SetControl(V4L2_CID_EXPOSURE_AUTO, V4L2_EXPOSURE_MANUAL);
++
++	case ONI_STREAM_PROPERTY_EXPOSURE:
++	case ONI_STREAM_PROPERTY_GAIN:
++		if (dataSize != (int)sizeof(int))
++		{
++			return ONI_STATUS_BAD_PARAMETER;
++		}
++		return SetControl(propertyId == ONI_STREAM_PROPERTY_EXPOSURE ? V4L2_CID_EXPOSURE_ABSOLUTE : V4L2_CID_GAIN, *(const int*)data);
++
++	default:
++		return ONI_STATUS_NOT_SUPPORTED;
++	}
++}
++
++void XnOniUvcColorStream::notifyAllProperties()
++{
++	OniVideoMode mode = m_modes[m_currentMode].mode;
++	raisePropertyChanged(ONI_STREAM_PROPERTY_VIDEO_MODE, &mode, sizeof(mode));
++	OniBool mirror = m_mirror ? TRUE : FALSE;
++	raisePropertyChanged(ONI_STREAM_PROPERTY_MIRRORING, &mirror, sizeof(mirror));
++}
++
++#endif // __linux__
+diff --git a/Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.h b/Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.h
+new file mode 100644
+index 0000000..6d5f9aa
+--- /dev/null
++++ b/Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.h
+@@ -0,0 +1,106 @@
++/*
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Colour stream for PS1080-class depth sensors whose colour camera is a
++ * separate UVC device on the same USB hub (the Orbbec Astra Pro is one: its
++ * depth sensor is 2bc5:0403 and its colour camera 2bc5:0501). The camera is
++ * read through V4L2 and offered to OpenNI as the device's colour sensor.
++ */
++#ifndef XN_ONI_UVC_COLOR_STREAM_H
++#define XN_ONI_UVC_COLOR_STREAM_H
++
++#include <Driver/OniDriverAPI.h>
++#include <stdint.h>
++#include <atomic>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++struct XnUvcVideoMode
++{
++	OniVideoMode mode;   // what OpenNI applications see
++	uint32_t fourcc;     // what the camera sends (V4L2_PIX_FMT_YUYV or V4L2_PIX_FMT_MJPEG)
++};
++
++class XnUvcColorCamera
++{
++public:
++	// V4L2 capture nodes (e.g. /dev/video0) of UVC cameras from the same maker
++	// as the depth device named by uri ("vvvv/pppp@bus/address"), best first:
++	// cameras on the depth sensor's own hub before any other.
++	static bool FindCandidates(const char* uri, std::vector<std::string>& nodes,
++		const char* sysfsRoot = "/sys", const char* devRoot = "/dev");
++
++	// Opens the node and lists its video modes; false if it is not a usable
++	// capture device.
++	bool Probe(const std::string& node);
++
++	const std::string& Node() const { return m_node; }
++	const std::vector<XnUvcVideoMode>& Modes() const { return m_modes; }
++
++	// Builds the OpenNI modes from what the camera offers natively.
++	static void BuildModes(const std::vector<XnUvcVideoMode>& native, std::vector<XnUvcVideoMode>& modes);
++
++private:
++	std::string m_node;
++	std::vector<XnUvcVideoMode> m_modes;
++};
++
++class XnOniUvcColorStream : public oni::driver::StreamBase
++{
++public:
++	XnOniUvcColorStream(const std::string& node, const std::vector<XnUvcVideoMode>& modes);
++	virtual ~XnOniUvcColorStream();
++
++	virtual OniStatus start();
++	virtual void stop();
++
++	virtual OniStatus getProperty(int propertyId, void* data, int* pDataSize);
++	virtual OniStatus setProperty(int propertyId, const void* data, int dataSize);
++	virtual OniBool isPropertySupported(int propertyId);
++	virtual void notifyAllProperties();
++
++	virtual int getRequiredFrameSize();
++
++private:
++	struct Buffer
++	{
++		void* start;
++		size_t length;
++	};
++
++	int FindMode(const OniVideoMode& mode) const;
++	bool OpenCapture();
++	void CloseCapture();
++	void CaptureLoop();
++	void Deliver(const uint8_t* data, size_t size, uint64_t timestampUs);
++	bool ControlFd(int* pFd, bool* pTemporary);
++	OniStatus GetControl(uint32_t id, int* pValue);
++	OniStatus SetControl(uint32_t id, int value);
++
++	std::string m_node;
++	std::vector<XnUvcVideoMode> m_modes;
++	int m_currentMode;
++	std::atomic<bool> m_mirror;
++	std::atomic<bool> m_running;
++	std::mutex m_lock;          // start/stop/mode changes
++	std::thread m_thread;
++	int m_fd;
++	int m_bytesPerLine;
++	std::vector<Buffer> m_buffers;
++	int m_frameIndex;
++};
++
++namespace xnuvc
++{
++	// Packed YUYV (BT.601, limited range) to RGB888, optionally mirrored.
++	void YuyvToRgb(const uint8_t* src, int width, int height, int srcStride, uint8_t* dst, bool mirror);
++	// Packed YUYV copy, optionally mirrored (width must be even).
++	void YuyvCopy(const uint8_t* src, int width, int height, int srcStride, uint8_t* dst, bool mirror);
++	// One MJPEG frame (Huffman tables may be missing, as UVC cameras send them)
++	// to RGB888 of exactly width x height; false on corrupt data or a size mismatch.
++	bool MjpegToRgb(const uint8_t* src, size_t size, int width, int height, uint8_t* dst, bool mirror);
++}
++
++#endif // XN_ONI_UVC_COLOR_STREAM_H
+-- 
+2.43.0
+

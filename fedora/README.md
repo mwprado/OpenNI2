@@ -30,14 +30,31 @@ Aplicação (C++, Python "openni", OpenCV, ROS)
         |
         v
   /usr/lib64/openni2/Drivers/
-        |-- libPS1080.so   ---> PrimeSense, Xtion, Astra Pro (2bc5:0403)
+        |-- libPS1080.so   ---> PrimeSense, Xtion, Astra Pro (2bc5:0403
+        |                        + câmera colorida UVC 2bc5:0501 pela V4L2)
         |-- libPSLink.so   ---> PrimeSense Capri
         |-- libOniFile.so  ---> gravações .oni
         `-- libFreenectDriver.so  (libfreenect-openni, Kinect v1)
 ```
 
-A câmera colorida da Astra Pro (`2bc5:0501`) é uma webcam UVC comum: é lida
-pela V4L2 (`/dev/video0`), não pelo OpenNI2.
+A câmera colorida da Astra Pro (`2bc5:0501`) é uma webcam UVC comum, ligada
+ao mesmo hub USB interno do sensor de profundidade. O patch 0008 faz o driver
+PS1080 achá-la pelo sysfs e oferecê-la como o sensor de cor do próprio
+dispositivo, lida pela V4L2. Assim o NiViewer2, o Python `openni` e o ROS
+recebem cor e profundidade pelo mesmo `Device`.
+
+| Variável | Efeito |
+|---|---|
+| `OPENNI2_UVC_COLOR=0` | Não usa a câmera UVC (só profundidade e IR) |
+| `OPENNI2_UVC_COLOR=/dev/video2` | Usa esse nó em vez de procurar |
+
+Modos de cor: RGB888 em todos os tamanhos e taxas que a câmera tem (lidos em
+YUYV, sem compressão, quando a câmera oferece; senão em MJPEG) e YUYV como
+vem da câmera. O padrão é RGB888 640×480 a 30 fps. Espelhamento, balanço de
+branco automático, exposição automática, exposição (na unidade da câmera,
+100 µs) e ganho são repassados à câmera. A sincronização de quadros entre
+cor e profundidade não é possível com uma câmera separada, e o registro
+profundidade→cor do firmware ainda precisa ser testado com a Astra Pro.
 
 ## Pacotes
 
@@ -61,6 +78,7 @@ precisa do `openni2-devel`.
 | `0005-Build-against-the-system-libjpeg-instead-of-the-bund.patch` | Usa a libjpeg do sistema (`libjpeg-turbo`) em vez da cópia embutida |
 | `0006-BuildSystem-let-distributions-build-executables-with.patch` | Tira o runpath `./` dos programas (`NO_LOCAL_RPATH=1`), que o `check-rpaths` do Fedora rejeita |
 | `0007-NiViewer-scale-the-picture-to-the-window-on-reshape.patch` | O NiViewer2 centraliza e amplia a imagem na janela, mantendo a proporção, e o ponteiro vermelho acompanha o mouse (antes desenhava só num canto de 1280×1024) |
+| `0008-PS1080-colour-stream-from-the-Orbbec-Astra-Pro-s-UVC.patch` | A câmera colorida UVC da Astra Pro aparece como o sensor de cor do dispositivo OpenNI2 |
 
 ### Por que o patch da Astra Pro é tão pequeno
 
@@ -150,8 +168,14 @@ Reconecte a câmera depois da instalação, para a regra udev valer.
 
 ```bash
 lsusb | grep -i 2bc5          # 2bc5:0403 = profundidade, 2bc5:0501 = cor
-NiViewer2                     # profundidade e IR
+NiViewer2                     # profundidade, cor e IR
 ```
+
+No NiViewer2: `7` põe profundidade e cor lado a lado (o padrão), `8` e `9`
+sobrepõem a profundidade à cor, `=` mostra só a cor, `m` espelha, `i` liga o
+registro profundidade→cor do firmware, `a`/`q` ligam e desligam exposição e
+balanço de branco automáticos, `e`/`E` e `g`/`G` mudam exposição e ganho, e
+`?` mostra a ajuda.
 
 Se o NiViewer2 abrir a câmera mas a profundidade vier vazia ou errada, a
 suspeita é a versão do firmware: o driver da Orbbec trata versões principais
