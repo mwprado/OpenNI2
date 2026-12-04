@@ -58,6 +58,7 @@ precisa do `openni2-devel`.
 | `0002-Core-fall-back-to-a-system-wide-OpenNI.ini.patch` | Lê `/etc/openni2/OpenNI.ini` quando não há `OpenNI.ini` ao lado da biblioteca |
 | `0003-Core-give-libOpenNI2-the-soname-libOpenNI2.so.0-on-L.patch` | Soname versionado, para separar runtime e `-devel` |
 | `0004-PS1080-optional-depth-speckle-filter-automatic-for-O.patch` | Filtro de manchas de profundidade, automático para câmeras Orbbec |
+| `0005-Build-against-the-system-libjpeg-instead-of-the-bund.patch` | Usa a libjpeg do sistema (`libjpeg-turbo`) em vez da cópia embutida |
 
 ### Por que o patch da Astra Pro é tão pequeno
 
@@ -154,6 +155,27 @@ Se o NiViewer2 abrir a câmera mas a profundidade vier vazia ou errada, a
 suspeita é a versão do firmware: o driver da Orbbec trata versões principais
 acima de 5 de forma diferente do driver aberto.
 
+## Bibliotecas do Fedora
+
+O código original traz cópias de bibliotecas em `ThirdParty/`. O pacote apaga
+essas cópias no `%prep` e usa as do Fedora:
+
+| Cópia embutida | Substituída por |
+| --- | --- |
+| `ThirdParty/LibJPEG` (libjpeg 6b) | `libjpeg-turbo` (patch 0005) |
+| `ThirdParty/GL/GL` (gl.h, glext.h, glut.h) e DLLs do GLUT | `mesa-libGL-devel` e `freeglut-devel` |
+
+Fica só o `glh` (`ThirdParty/GL/glh`), cabeçalhos auxiliares usados pelo
+NiViewer2 que o Fedora não empacota; o `openni2-tools` declara
+`Provides: bundled(glh)`.
+
 ## Licença
 
-OpenNI2 e XnLib: Apache-2.0. libjpeg 6b embutida (codec de gravação): IJG.
+| Pacote | Licença |
+| --- | --- |
+| `openni2`, `openni2-devel` | Apache-2.0 |
+| `openni2-tools` | Apache-2.0 AND BSD-3-Clause (glh) |
+
+As bibliotecas do Fedora usadas são ligadas dinamicamente e têm licenças
+permissivas compatíveis (a `libjpeg-turbo` é Zlib, BSD-3-Clause, MIT e IJG);
+por isso não entram no campo `License` deste pacote.

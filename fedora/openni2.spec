@@ -9,9 +9,9 @@ Version:        2.2.0.33
 Release:        1.git%{shortcommit}%{?dist}
 Summary:        Open Natural Interaction 2 runtime for depth sensors
 
-# OpenNI2 and XnLib are Apache-2.0; the bundled libjpeg 6b used by the
-# recording codec is IJG.
-License:        Apache-2.0 AND IJG
+# OpenNI2 and XnLib are Apache-2.0. The bundled libjpeg 6b is removed in
+# %%prep and the system libjpeg-turbo is used instead.
+License:        Apache-2.0
 # Mirror of https://github.com/structureio/OpenNI2, the community OpenNI2 tree
 # Structure (formerly Occipital) has maintained since PrimeSense closed the
 # original project; kept so the source stays available.
@@ -30,6 +30,8 @@ Patch2:         0003-Core-give-libOpenNI2-the-soname-libOpenNI2.so.0-on-L.patch
 # driver applies to Astra sensors; automatic for USB vendor 2bc5 and
 # configurable in /etc/openni2/PS1080.ini.
 Patch3:         0004-PS1080-optional-depth-speckle-filter-automatic-for-O.patch
+# Link the system libjpeg (libjpeg-turbo) instead of the bundled 6b copy.
+Patch4:         0005-Build-against-the-system-libjpeg-instead-of-the-bund.patch
 
 # The upstream x86 build system passes -msse3; Arm needs PLATFORM=Arm and has
 # not been tested.
@@ -38,6 +40,7 @@ ExclusiveArch:  x86_64
 BuildRequires:  gcc-c++
 BuildRequires:  make
 BuildRequires:  libusb1-devel
+BuildRequires:  libjpeg-turbo-devel
 BuildRequires:  systemd-devel
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  freeglut-devel
@@ -72,7 +75,10 @@ libOpenNI2.so and therefore needs this package too.
 
 %package tools
 Summary:        OpenNI2 viewer and sensor consoles
+# NiViewer2 compiles in the header-only glh helpers (BSD-3-Clause).
+License:        Apache-2.0 AND BSD-3-Clause
 Requires:       %{name}%{?_isa} = %{version}-%{release}
+Provides:       bundled(glh)
 
 %description tools
 NiViewer2, an OpenGL viewer for the depth, IR and colour streams, plus the
@@ -81,6 +87,12 @@ PS1080Console and PSLinkConsole sensor maintenance consoles.
 
 %prep
 %autosetup -p1 -n OpenNI2-%{commit}
+# Use Fedora's libraries instead of the copies shipped in ThirdParty/:
+#  - libjpeg 6b -> libjpeg-turbo (patch 0005)
+#  - OpenGL/GLUT headers and Windows GLUT binaries -> mesa-libGL and freeglut
+# Only glh (header-only helpers for NiViewer, not packaged in Fedora) stays.
+rm -rf ThirdParty/LibJPEG
+rm -rf ThirdParty/GL/GL ThirdParty/GL/glut32.* ThirdParty/GL/glut64.*
 
 
 %build
@@ -151,6 +163,15 @@ LIB=%{buildroot}%{_libdir}/libOpenNI2.so.%{soversion}
 
 readelf -d ${LIB} | grep -q 'SONAME.*libOpenNI2.so.%{soversion}'
 
+# JPEG comes from the system library, not from a bundled copy.
+for so in ${LIB} %{buildroot}%{_libdir}/openni2/Drivers/libPS1080.so %{buildroot}%{_libdir}/openni2/Drivers/libOniFile.so; do
+    readelf -d ${so} | grep -q 'NEEDED.*libjpeg'
+    if nm -D --defined-only ${so} | grep -q ' jpeg_'; then
+        echo "bundled libjpeg symbols in ${so}" >&2
+        exit 1
+    fi
+done
+
 # The system configuration must point at the packaged drivers.
 grep -qx 'Repository=%{_libdir}/openni2/Drivers' %{buildroot}%{_sysconfdir}/openni2/OpenNI.ini
 
@@ -215,3 +236,4 @@ rm -rf ${TMP}
 - System-wide /etc/openni2 configuration, drivers in %%{_libdir}/openni2/Drivers
 - Versioned soname libOpenNI2.so.0; udev rules use uaccess
 - Depth speckle filter in the PS1080 driver, automatic for Orbbec sensors
+- Use Fedora's libjpeg-turbo, Mesa GL and freeglut instead of the bundled copies
