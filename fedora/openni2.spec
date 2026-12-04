@@ -6,7 +6,7 @@
 
 Name:           openni2
 Version:        2.2.0.33
-Release:        1.git%{shortcommit}%{?dist}
+Release:        2.git%{shortcommit}%{?dist}
 Summary:        Open Natural Interaction 2 runtime for depth sensors
 
 # OpenNI2 and XnLib are Apache-2.0. The bundled libjpeg 6b is removed in
@@ -34,6 +34,9 @@ Patch3:         0004-PS1080-optional-depth-speckle-filter-automatic-for-O.patch
 Patch4:         0005-Build-against-the-system-libjpeg-instead-of-the-bund.patch
 # Let NO_LOCAL_RPATH=1 drop the insecure "./" runpath from the executables.
 Patch5:         0006-BuildSystem-let-distributions-build-executables-with.patch
+# NiViewer goes full screen but kept drawing in a 1280x1024 corner, with its
+# pointer away from the mouse.
+Patch6:         0007-NiViewer-scale-the-picture-to-the-window-on-reshape.patch
 
 # The upstream x86 build system passes -msse3; Arm needs PLATFORM=Arm and has
 # not been tested.
@@ -240,6 +243,10 @@ rm -rf ${TMP}
 
 
 %changelog
+* Fri Dec 04 2026 Moacyr Prado <mwprado@github> - 2.2.0.33-2.git3b787cc
+- NiViewer2 scales the picture to the window, centred, instead of a 1280x1024
+  corner, and its pointer follows the mouse again
+
 * Thu Dec 03 2026 Moacyr Prado <mwprado@github> - 2.2.0.33-1.git3b787cc
 - Initial package of the Structure OpenNI2 tree
 - PS1080 driver recognises the Orbbec Astra Pro depth sensor (2bc5:0403)

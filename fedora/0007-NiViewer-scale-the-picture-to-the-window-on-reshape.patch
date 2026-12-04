@@ -1,0 +1,93 @@
+From 32e8d164eacdc3d3b13b2ad28b69748d395eb101 Mon Sep 17 00:00:00 2001
+From: Moacyr Prado <mwprado@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 11:49:53 -0300
+Subject: [PATCH 7/7] NiViewer: scale the picture to the window on reshape
+
+NiViewer draws everything in a fixed 1280x1024 space but registers a GLUT
+reshape callback, so GLUT never updates the viewport. After glutFullScreen()
+the picture stays in the 1280x1024 corner it had at window creation (a
+quarter of a 2560x1440 screen), and the pointer NiViewer draws itself lands
+away from the real mouse position.
+
+Set a viewport that scales the drawing space to the window, centred and
+keeping its 5:4 aspect ratio, and map mouse events through the same
+rectangle so the pointer and the depth read-out follow the mouse.
+---
+ Source/Tools/NiViewer/NiViewer.cpp | 44 ++++++++++++++++++++++++++++--
+ 1 file changed, 42 insertions(+), 2 deletions(-)
+
+diff --git a/Source/Tools/NiViewer/NiViewer.cpp b/Source/Tools/NiViewer/NiViewer.cpp
+index a0c2f06..01b9c56 100644
+--- a/Source/Tools/NiViewer/NiViewer.cpp
++++ b/Source/Tools/NiViewer/NiViewer.cpp
+@@ -122,18 +122,32 @@ glut_callbacks cb;
+ 
+ IntPair mouseLocation;
+ IntPair windowSize;
++// Part of the window the WIN_SIZE_X x WIN_SIZE_Y picture is drawn in (see reshapeCallback).
++IntPair viewOrigin = { 0, 0 };
++IntPair viewSize = { WIN_SIZE_X, WIN_SIZE_Y };
+ 
+ // --------------------------------
+ // Utilities
+ // --------------------------------
++// Window pixel -> NiViewer's WIN_SIZE_X x WIN_SIZE_Y drawing space.
++static int windowToPictureX(int x)
++{
++	return viewSize.X > 0 ? int((double)(x - viewOrigin.X) / viewSize.X * WIN_SIZE_X) : x;
++}
++
++static int windowToPictureY(int y)
++{
++	return viewSize.Y > 0 ? int((double)(y - viewOrigin.Y) / viewSize.Y * WIN_SIZE_Y) : y;
++}
++
+ void motionCallback(int x, int y)
+ {
+-	mouseInputMotion(int((double)x/windowSize.X*WIN_SIZE_X), int((double)y/windowSize.Y*WIN_SIZE_Y));
++	mouseInputMotion(windowToPictureX(x), windowToPictureY(y));
+ }
+ 
+ void mouseCallback(int button, int state, int x, int y)
+ {
+-	mouseInputButton(button, state, int((double)x/windowSize.X*WIN_SIZE_X), int((double)y/windowSize.Y*WIN_SIZE_Y));
++	mouseInputButton(button, state, windowToPictureX(x), windowToPictureY(y));
+ }
+ 
+ void keyboardCallback(unsigned char key, int /*x*/, int /*y*/)
+@@ -169,6 +183,32 @@ void reshapeCallback(int width, int height)
+ 	windowSize.X = width;
+ 	windowSize.Y = height;
+ 	windowReshaped(width, height);
++
++	// GLUT only resets the viewport itself when no reshape callback is registered.
++	// Everything is drawn in a fixed WIN_SIZE_X x WIN_SIZE_Y space, so scale it to
++	// the window, keeping its aspect ratio (letterboxed), instead of leaving it in
++	// the corner it had at window creation (e.g. after going full screen).
++	if (width <= 0 || height <= 0)
++	{
++		return;
++	}
++	int viewWidth = width;
++	int viewHeight = height;
++	if ((long long)width * WIN_SIZE_Y > (long long)height * WIN_SIZE_X)
++	{
++		viewWidth = (int)((long long)height * WIN_SIZE_X / WIN_SIZE_Y);
++	}
++	else
++	{
++		viewHeight = (int)((long long)width * WIN_SIZE_Y / WIN_SIZE_X);
++	}
++	// glViewport counts from the bottom, mouse events from the top; centred, the
++	// margins are equal, so the same offsets serve both.
++	viewOrigin.X = (width - viewWidth) / 2;
++	viewOrigin.Y = (height - viewHeight) / 2;
++	viewSize.X = viewWidth;
++	viewSize.Y = viewHeight;
++	glViewport(viewOrigin.X, height - viewOrigin.Y - viewHeight, viewWidth, viewHeight);
+ }
+ 
+ void idleCallback()
+-- 
+2.43.0
+

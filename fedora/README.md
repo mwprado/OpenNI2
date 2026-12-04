@@ -60,6 +60,7 @@ precisa do `openni2-devel`.
 | `0004-PS1080-optional-depth-speckle-filter-automatic-for-O.patch` | Filtro de manchas de profundidade, automático para câmeras Orbbec |
 | `0005-Build-against-the-system-libjpeg-instead-of-the-bund.patch` | Usa a libjpeg do sistema (`libjpeg-turbo`) em vez da cópia embutida |
 | `0006-BuildSystem-let-distributions-build-executables-with.patch` | Tira o runpath `./` dos programas (`NO_LOCAL_RPATH=1`), que o `check-rpaths` do Fedora rejeita |
+| `0007-NiViewer-scale-the-picture-to-the-window-on-reshape.patch` | O NiViewer2 centraliza e amplia a imagem na janela, mantendo a proporção, e o ponteiro vermelho acompanha o mouse (antes desenhava só num canto de 1280×1024) |
 
 ### Por que o patch da Astra Pro é tão pequeno
 
