@@ -80,6 +80,7 @@ precisa do `openni2-devel`.
 | `0007-NiViewer-scale-the-picture-to-the-window-on-reshape.patch` | O NiViewer2 centraliza e amplia a imagem na janela, mantendo a proporção, e o ponteiro vermelho acompanha o mouse (antes desenhava só num canto de 1280×1024) |
 | `0008-PS1080-colour-stream-from-the-Orbbec-Astra-Pro-s-UVC.patch` | A câmera colorida UVC da Astra Pro aparece como o sensor de cor do dispositivo OpenNI2 |
 | `0009-NiViewer-use-the-whole-screen-and-centre-the-picture.patch` | O NiViewer2 usa a largura toda de telas largas (16:9) e centraliza as imagens, também lado a lado |
+| `0010-PS1080-prefer-the-Astra-Pro-s-UVC-camera-to-a-firmwa.patch` | Usa a câmera UVC mesmo quando o firmware diz ter um sensor de imagem próprio (que não manda imagem) |
 
 ### Por que o patch da Astra Pro é tão pequeno
 

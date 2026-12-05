@@ -1,0 +1,146 @@
+From 441ef6c8d0ab2372724bb895505e6cea446da7ed Mon Sep 17 00:00:00 2001
+From: Moacyr Prado <mwprado@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:57:35 -0300
+Subject: [PATCH 10/10] PS1080: prefer the Astra Pro's UVC camera to a firmware image
+ sensor
+
+The UVC colour stream was only offered when the firmware reported no image
+sensor. If an Astra Pro's firmware reports one anyway, OpenNI applications
+got that sensor, which sends no pictures, and the UVC camera stayed unused.
+
+For Orbbec sensors, look for the UVC camera first. When the firmware does
+report an image sensor, accept only a camera on the sensor's own USB hub,
+so that a model with a real image sensor keeps it even when another
+Orbbec camera is plugged in elsewhere.
+---
+ .../Drivers/PS1080/DriverImpl/XnOniDevice.cpp | 36 ++++++++++---------
+ .../Drivers/PS1080/DriverImpl/XnOniDevice.h   |  2 +-
+ .../PS1080/DriverImpl/XnOniUvcColorStream.cpp |  6 +++-
+ .../PS1080/DriverImpl/XnOniUvcColorStream.h   |  5 +--
+ 4 files changed, 28 insertions(+), 21 deletions(-)
+
+diff --git a/Source/Drivers/PS1080/DriverImpl/XnOniDevice.cpp b/Source/Drivers/PS1080/DriverImpl/XnOniDevice.cpp
+index a14f543..23cec8c 100644
+--- a/Source/Drivers/PS1080/DriverImpl/XnOniDevice.cpp
++++ b/Source/Drivers/PS1080/DriverImpl/XnOniDevice.cpp
+@@ -48,7 +48,7 @@ XnOniDevice::~XnOniDevice()
+ 	m_sensor.Destroy();
+ }
+ 
+-XnBool XnOniDevice::FindUvcColorCamera()
++XnBool XnOniDevice::FindUvcColorCamera(XnBool siblingsOnly)
+ {
+ #ifdef __linux__
+ 	// OPENNI2_UVC_COLOR=0 turns this off; a /dev/videoN path picks the camera.
+@@ -62,7 +62,7 @@ XnBool XnOniDevice::FindUvcColorCamera()
+ 	{
+ 		nodes.push_back(setting);
+ 	}
+-	else if (!XnUvcColorCamera::FindCandidates(m_info.uri, nodes))
++	else if (!XnUvcColorCamera::FindCandidates(m_info.uri, nodes, siblingsOnly ? true : false))
+ 	{
+ 		return FALSE;
+ 	}
+@@ -143,7 +143,23 @@ XnStatus XnOniDevice::FillSupportedVideoModes()
+ 	XnUInt64 nImageSupported = FALSE;
+ 	XnStatus nRetVal = m_sensor.GetProperty(XN_MASK_DEVICE, XN_MODULE_PROPERTY_IMAGE_SUPPORTED, &nImageSupported);
+ 	XN_IS_STATUS_OK(nRetVal);
+-	if (nImageSupported)
++	// Orbbec sensors whose colour camera is a UVC device on their own hub (the
++	// Astra Pro): use that camera even if the firmware claims an image sensor,
++	// which then sends nothing. Without an image sensor, any Orbbec UVC camera.
++	if (m_info.usbVendorId == 0x2BC5 && FindUvcColorCamera(nImageSupported ? TRUE : FALSE))
++	{
++		++s;
++		const std::vector<XnUvcVideoMode>& modes = m_pUvcColor->Modes();
++		m_sensors[s].sensorType             = ONI_SENSOR_COLOR;
++		m_sensors[s].numSupportedVideoModes = (int)modes.size();
++		m_sensors[s].pSupportedVideoModes   = XN_NEW_ARR(OniVideoMode, modes.size());
++		XN_VALIDATE_ALLOC_PTR(m_sensors[s].pSupportedVideoModes);
++		for (size_t i = 0; i < modes.size(); ++i)
++		{
++			m_sensors[s].pSupportedVideoModes[i] = modes[i].mode;
++		}
++	}
++	else if (nImageSupported)
+ 	{
+ 		++s;
+ 		nSupportedModes = m_sensor.GetDevicePrivateData()->FWInfo.imageModes.GetSize();
+@@ -195,20 +211,6 @@ XnStatus XnOniDevice::FillSupportedVideoModes()
+ 		}
+ 		m_sensors[s].numSupportedVideoModes = writeIndex;
+ 	}
+-	else if (m_info.usbVendorId == 0x2BC5 && FindUvcColorCamera()) // Orbbec
+-	{
+-		// No colour in the depth sensor itself: offer the UVC camera beside it.
+-		++s;
+-		const std::vector<XnUvcVideoMode>& modes = m_pUvcColor->Modes();
+-		m_sensors[s].sensorType             = ONI_SENSOR_COLOR;
+-		m_sensors[s].numSupportedVideoModes = (int)modes.size();
+-		m_sensors[s].pSupportedVideoModes   = XN_NEW_ARR(OniVideoMode, modes.size());
+-		XN_VALIDATE_ALLOC_PTR(m_sensors[s].pSupportedVideoModes);
+-		for (size_t i = 0; i < modes.size(); ++i)
+-		{
+-			m_sensors[s].pSupportedVideoModes[i] = modes[i].mode;
+-		}
+-	}
+ 
+ 	// IR
+ 	++s;
+diff --git a/Source/Drivers/PS1080/DriverImpl/XnOniDevice.h b/Source/Drivers/PS1080/DriverImpl/XnOniDevice.h
+index e59f932..2f87610 100644
+--- a/Source/Drivers/PS1080/DriverImpl/XnOniDevice.h
++++ b/Source/Drivers/PS1080/DriverImpl/XnOniDevice.h
+@@ -77,7 +77,7 @@ public:
+ 
+ private:
+ 	XnStatus FillSupportedVideoModes();
+-	XnBool FindUvcColorCamera();
++	XnBool FindUvcColorCamera(XnBool siblingsOnly);
+ 
+ 	OniDeviceInfo m_info;
+ 	int m_numSensors;
+diff --git a/Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.cpp b/Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.cpp
+index a17b28d..b2af8a2 100644
+--- a/Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.cpp
++++ b/Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.cpp
+@@ -110,7 +110,7 @@ static bool listDir(const std::string& path, std::vector<std::string>& names)
+ //---------------------------------------------------------------------------
+ // XnUvcColorCamera
+ //---------------------------------------------------------------------------
+-bool XnUvcColorCamera::FindCandidates(const char* uri, std::vector<std::string>& nodes, const char* sysfsRoot, const char* devRoot)
++bool XnUvcColorCamera::FindCandidates(const char* uri, std::vector<std::string>& nodes, bool siblingsOnly, const char* sysfsRoot, const char* devRoot)
+ {
+ 	nodes.clear();
+ 
+@@ -175,6 +175,10 @@ bool XnUvcColorCamera::FindCandidates(const char* uri, std::vector<std::string>&
+ 		}
+ 		Candidate c;
+ 		c.sibling = (parentOf(usbDevice) == hub);
++		if (siblingsOnly && !c.sibling)
++		{
++			continue;
++		}
+ 		c.index = 0; // 0 is the picture, higher indices are metadata nodes
+ 		readNumber(v4l + "/" + names[i] + "/index", 10, &c.index);
+ 		c.name = names[i];
+diff --git a/Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.h b/Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.h
+index 6d5f9aa..c519309 100644
+--- a/Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.h
++++ b/Source/Drivers/PS1080/DriverImpl/XnOniUvcColorStream.h
+@@ -28,9 +28,10 @@ class XnUvcColorCamera
+ public:
+ 	// V4L2 capture nodes (e.g. /dev/video0) of UVC cameras from the same maker
+ 	// as the depth device named by uri ("vvvv/pppp@bus/address"), best first:
+-	// cameras on the depth sensor's own hub before any other.
++	// cameras on the depth sensor's own hub before any other (only those if
++	// siblingsOnly).
+ 	static bool FindCandidates(const char* uri, std::vector<std::string>& nodes,
+-		const char* sysfsRoot = "/sys", const char* devRoot = "/dev");
++		bool siblingsOnly = false, const char* sysfsRoot = "/sys", const char* devRoot = "/dev");
+ 
+ 	// Opens the node and lists its video modes; false if it is not a usable
+ 	// capture device.
+-- 
+2.43.0
+
